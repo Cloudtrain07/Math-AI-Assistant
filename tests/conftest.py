@@ -59,9 +59,23 @@ def pytest_configure(config):
         providers_module, "PROVIDERS_FILE", Path(data_dir.name) / "providers.json"
     )
     patch.setattr(runtime_module, "DEFAULT_DATA_DIR", Path(data_dir.name))
+    # 测试显式选择 JSON 模式：正常入口缺省强制 MySQL（缺配置即报错），
+    # 测试范围内的 build_runtime 缺省不连接数据库
+    patch.setattr(runtime_module, "DEFAULT_DATABASE_FROM_ENV", False)
     # 兜底：防止系统环境变量里的真实 Key 进入测试进程
     patch.setenv("DEEPSEEK_API_KEY", "")
     patch.setenv("OPENAI_API_KEY", "")
+
+    # 数据库模式隔离：本机 .env 的 MAA_DB_* 不得让既有 JSON 模式测试改道
+    # MySQL；数据库集成测试通过 tests/db_support.py 专用变量自行连接
+    for _db_var in (
+        "MAA_DB_HOST",
+        "MAA_DB_PORT",
+        "MAA_DB_NAME",
+        "MAA_DB_USER",
+        "MAA_DB_PASSWORD",
+    ):
+        os.environ.pop(_db_var, None)
 
     # 隔离测试进程内显式直连：清掉代理环境变量并令回环地址不走代理，
     # 避免系统代理劫持 浏览器/API 客户端→uvicorn、MAA→假上游 两段的
@@ -241,7 +255,8 @@ class MemoryDailyUsageStore:
             day[_LOGINS_KEY] = int(day.get(_LOGINS_KEY, 0) or 0) + 1
             return int(day[_LOGINS_KEY])
 
-    def add_question(self, date: str) -> int:
+    def add_question(self, date: str, account: str = "") -> int:
+        # account 参数与数据库模式的 question_events 对齐（按账号记事件）
         with self._lock:
             day = self._data.setdefault(date, {})
             day[_QUESTIONS_KEY] = int(day.get(_QUESTIONS_KEY, 0) or 0) + 1

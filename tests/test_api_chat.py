@@ -634,15 +634,16 @@ def test_history_corrupt_file_serves_empty_with_notice(api_runtime):
 # ===================== 网页覆盖：最大输出 token 与最大等待时间 =====================
 
 
-def test_web_limit_override_reaches_client(env):
+@pytest.mark.parametrize("output_tokens", [480000, 600000])
+def test_web_limit_override_reaches_client(env, output_tokens):
     """覆盖值随请求经核心原样到达客户端调用参数。"""
     tc, _, fake, _, _ = env
     status, events = _chat(
-        tc, "解方程 x+1=2", max_output_tokens=48000, max_wait_seconds=900
+        tc, "解方程 x+1=2", max_output_tokens=output_tokens, max_wait_seconds=900
     )
     assert status == 200
     assert events[-1][0] == "done"
-    assert fake.limit_calls[-1] == {"max_tokens": 48000, "max_wait_seconds": 900}
+    assert fake.limit_calls[-1] == {"max_tokens": output_tokens, "max_wait_seconds": 900}
 
 
 def test_web_limit_absent_uses_runtime_settings(env):
@@ -660,7 +661,7 @@ def test_web_limit_absent_uses_runtime_settings(env):
 
 def test_web_limit_blank_follows_env_values(monkeypatch, tmp_path):
     """留空时按 .env 环境变量解析的 settings 生效（而非硬编码常量）。"""
-    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "12345")
+    monkeypatch.setenv("MAX_OUTPUT_TOKENS", "300000")
     monkeypatch.setenv("MAX_WAIT_SECONDS", "77")
     accounts_path = tmp_path / "accounts.json"
     accounts_path.write_text(
@@ -676,7 +677,7 @@ def test_web_limit_blank_follows_env_values(monkeypatch, tmp_path):
 
     status, _ = _chat(tc, "解方程 x+1=2")
     assert status == 200
-    assert fake.limit_calls[-1] == {"max_tokens": 12345, "max_wait_seconds": 77}
+    assert fake.limit_calls[-1] == {"max_tokens": 300000, "max_wait_seconds": 77}
 
 
 @pytest.mark.parametrize(
@@ -685,7 +686,7 @@ def test_web_limit_blank_follows_env_values(monkeypatch, tmp_path):
         {"max_output_tokens": True},
         {"max_output_tokens": 48000.5},
         {"max_output_tokens": 50},
-        {"max_output_tokens": 200001},
+        {"max_output_tokens": 600001},
         {"max_wait_seconds": False},
         {"max_wait_seconds": 1.5},
         {"max_wait_seconds": 5},
@@ -710,7 +711,7 @@ def test_continue_accepts_web_limits(env):
     status, _ = _chat(tc, "第一题")
     assert status == 200
     resp = tc.post(
-        "/api/continue", json={"max_output_tokens": 48000, "max_wait_seconds": 900}
+        "/api/continue", json={"max_output_tokens": 600000, "max_wait_seconds": 900}
     )
     assert resp.status_code == 200
-    assert fake.limit_calls[-1] == {"max_tokens": 48000, "max_wait_seconds": 900}
+    assert fake.limit_calls[-1] == {"max_tokens": 600000, "max_wait_seconds": 900}

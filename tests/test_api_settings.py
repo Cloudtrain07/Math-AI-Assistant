@@ -987,7 +987,7 @@ def test_continue_sends_resolved_web_limits(two_provider_env):
         {"max_output_tokens": 48000.5},
         {"max_output_tokens": 48000.0},  # 整值小数同样拒绝，不静默收整
         {"max_output_tokens": 50},
-        {"max_output_tokens": 200001},
+        {"max_output_tokens": 600001},
         {"max_wait_seconds": True},
         {"max_wait_seconds": 1.5},
         {"max_wait_seconds": 14},

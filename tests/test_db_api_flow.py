@@ -1,0 +1,443 @@
+# -*- coding: utf-8 -*-
+"""真实 MySQL 集成测试：聊天 API 端到端记账（真实 uvicorn + 真实 OpenAI SDK +
+进程内可控假上游 + 测试库）。
+
+覆盖验收第 3、4 组：普通回答、摘要加回答（提问 +1、调用 +2、日账 +500、
+登录 +0）、真实 HTTP 客户端断开后 attach 原生成（续接后增量相同、上游不
+重复请求）、SDK 真正发出的重试请求独立记账、重启后 Cookie 有效、停用账号
+旧会话鉴权失败、数据库模式重置密码撤销会话。
+"""
+
+import json
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from api import create_api_app
+from core.db import accounts_store
+from core.db.usage_store import DbUsageStore
+from db_support import (
+    db_database,
+    mysql_params,
+)
+from db_support import (
+    DBFakeUpstream,
+    build_db_runtime,
+    running_db_api,
+    seed_accounts,
+    write_history_file,
+)
+
+TODAY = __import__("datetime").date.today().isoformat()
+
+ANSWER_USAGE = {"prompt_tokens": 200, "completion_tokens": 180, "total_tokens": 380}
+SUMMARY_USAGE = {"prompt_tokens": 90, "completion_tokens": 30, "total_tokens": 120}
+
+
+@pytest.fixture()
+def db_env(db_database, tmp_path):
+    """DB 模式应用 + 假上游 + 种子账号；返回组件命名空间。"""
+    seed_accounts(db_database)
+    upstream = DBFakeUpstream(
+        {
+            "pieces": [("答", 0), ("案", 0.01)],
+            "answer_usage": ANSWER_USAGE,
+            "summary_usage": SUMMARY_USAGE,
+            "summary_content": "对话摘要内容",
+        }
+    )
+    upstream.start()
+    runtime = build_db_runtime(db_database, tmp_path, upstream)
+    app = create_api_app(runtime)
+    try:
+        with running_db_api(runtime, app) as base:
+            yield SimpleNamespace(
+                db=db_database,
+                runtime=runtime,
+                app=app,
+                upstream=upstream,
+                base=base,
+                # 与 runtime 同一实例：monkeypatch 才能打到实际使用的 store
+                store=runtime.daily_usage_store,
+            )
+    finally:
+        upstream.stop()
+
+
+def _login(env) -> httpx.Client:
+    client = httpx.Client(timeout=30)
+    resp = client.post(
+        f"{env.base}/api/login",
+        json={"username": "user1", "password": "db-pw-1"},
+    )
+    assert resp.status_code == 200
+    return client
+
+
+def _read_sse(env, client: httpx.Client, payload: dict) -> list[tuple[str, dict]]:
+    """发送聊天请求并读取完整 SSE 事件流。"""
+    events = []
+    with client.stream(
+        "POST", f"{env.base}/api/chat", json=payload
+    ) as resp:
+        assert resp.status_code == 200
+        buffer = ""
+        for chunk in resp.iter_text():
+            buffer += chunk
+            while "\n\n" in buffer:
+                block, buffer = buffer.split("\n\n", 1)
+                event, data = None, None
+                for line in block.splitlines():
+                    if line.startswith("event: "):
+                        event = line[7:].strip()
+                    elif line.startswith("data: "):
+                        data = json.loads(line[6:])
+                if event:
+                    events.append((event, data or {}))
+    return events
+
+
+def _read_sse_head(env, client: httpx.Client, payload: dict, n_events: int):
+    """发送请求并只读取前 n 个事件后断开连接（真实 HTTP 断连）。"""
+    with client.stream("POST", f"{env.base}/api/chat", json=payload) as resp:
+        assert resp.status_code == 200
+        events, buffer = [], ""
+        for chunk in resp.iter_text():
+            buffer += chunk
+            while "\n\n" in buffer:
+                block, buffer = buffer.split("\n\n", 1)
+                event, data = None, None
+                for line in block.splitlines():
+                    if line.startswith("event: "):
+                        event = line[7:].strip()
+                    elif line.startswith("data: "):
+                        data = json.loads(line[6:])
+                if event:
+                    events.append((event, data or {}))
+                if len(events) >= n_events:
+                    return events  # with 退出 → 连接断开
+    return events
+
+
+# ===================== 普通回答记账 =====================
+
+
+def test_login_counts_once_and_normal_answer_accounting(db_env):
+    env = db_env
+    client = _login(env)
+    assert env.store.get_logins(TODAY) == 1  # 登录事务记账
+    events = _read_sse(env, client, {"message": "1+1=?", "mode": "解答模式"})
+    kinds = [name for name, _ in events]
+    assert kinds[0] == "start" and kinds[-1] == "done"
+    done = dict(events)["done"]
+    assert done["turn_total"] == 380
+    assert done["daily_used"] == 380
+    assert done["global_used"] == 380
+    assert done["daily_status"] == "recorded"
+    # 提问 +1、调用 +1（仅回答，无摘要）、日账 +380、登录数不变
+    assert env.store.get_questions(TODAY) == 1
+    assert env.store.count_calls(TODAY) == 1
+    assert env.store.get_used(TODAY, "user1") == 380
+    assert env.store.get_total(TODAY) == 380
+    assert env.store.get_logins(TODAY) == 1
+    rows = env.db.query_all("SELECT * FROM model_calls")
+    assert len(rows) == 1
+    assert rows[0]["call_type"] == "answer"
+    assert rows[0]["model"] == "fake-db-model"
+    assert rows[0]["provider"] == "fake-db-provider"
+    assert rows[0]["usage_source"] == "api_reported"
+    assert rows[0]["status"] == "completed"
+    client.close()
+
+
+# ===================== 摘要加回答记账 =====================
+
+
+def test_summary_plus_answer_counts(db_env):
+    """摘要加回答：提问 +1、调用 +2、账号与全局日账各 +500、登录 +0。"""
+    env = db_env
+    write_history_file(
+        env.runtime,
+        "user1",
+        [
+            {"role": "user", "content": "较早的问题一"},
+            {"role": "assistant", "content": "较早的回答一"},
+            {"role": "user", "content": "较早的问题二"},
+            {"role": "assistant", "content": "较早的回答二"},
+        ],
+    )
+    client = _login(env)
+    events = _read_sse(env, client, {"message": "1+2=?", "mode": "解答模式"})
+    done = dict(events)["done"]
+    # 网页"单次回答用量"继续表示该回答（380）；日账含摘要 token（500）
+    assert done["turn_total"] == 380
+    assert done["daily_used"] == 500
+    assert done["global_used"] == 500
+    assert done["daily_status"] == "recorded"
+    # 预期：提问 +1、调用 +2（summary 120 + answer 380）、日账 +500、登录 +0
+    assert env.store.get_questions(TODAY) == 1
+    assert env.store.count_calls(TODAY) == 2
+    assert env.store.get_used(TODAY, "user1") == 500
+    assert env.store.get_total(TODAY) == 500
+    assert env.store.get_logins(TODAY) == 1  # 只有登录那一次
+    calls = {
+        r["call_type"]: r
+        for r in env.db.query_all("SELECT * FROM model_calls")
+    }
+    assert set(calls) == {"summary", "answer"}
+    assert calls["summary"]["total_tokens"] == 120
+    assert calls["answer"]["total_tokens"] == 380
+    # 回答与摘要可能使用不同模型/来源：各自记录实际请求模型（此处同模型）
+    assert calls["summary"]["model"] == "fake-db-model"
+    assert calls["answer"]["model"] == "fake-db-model"
+    # 假上游确实收到两次上游请求（一次非流式摘要、一次流式回答）
+    upstream_requests = env.upstream.requests()
+    assert [r["stream"] for r in upstream_requests] == [False, True]
+    client.close()
+
+
+# ===================== 断连后 attach 原生成 =====================
+
+
+def test_disconnect_then_attach_same_increment(db_env):
+    """真实 HTTP 客户端断开后 attach 原生成：续接后增量相同，上游不重复请求。"""
+    env = db_env
+    write_history_file(
+        env.runtime,
+        "user1",
+        [
+            {"role": "user", "content": "较早的问题一"},
+            {"role": "assistant", "content": "较早的回答一"},
+            {"role": "user", "content": "较早的问题二"},
+            {"role": "assistant", "content": "较早的回答二"},
+        ],
+    )
+    client = _login(env)
+    head = _read_sse_head(
+        env,
+        client,
+        {"message": "1+2=?", "mode": "解答模式", "background": True, "generation_id": "gen-1"},
+        n_events=1,
+    )
+    assert [name for name, _ in head] == ["start"]
+    client.close()  # 真实断开
+
+    # attach 原生成：重放同一生成，不重新调用模型
+    attach_client = httpx.Client(timeout=30)
+    attach_client.post(
+        f"{env.base}/api/login",
+        json={"username": "user1", "password": "db-pw-1"},
+    )
+    deadline = time.monotonic() + 30
+    events = []
+    while time.monotonic() < deadline:
+        events = _read_sse(
+            env,
+            attach_client,
+            {"action": "attach", "generation_id": "gen-1", "mode": "解答模式"},
+        )
+        kinds = [name for name, _ in events]
+        if kinds and kinds[-1] == "done":
+            break
+        time.sleep(0.2)
+    assert [name for name, _ in events][-1] == "done"
+    done = dict(events)["done"]
+    assert done["turn_total"] == 380  # 回答口径不变
+    assert done["daily_used"] == 500  # 日账含摘要
+    assert done["daily_status"] == "recorded"
+
+    # 记账增量与正常路径完全相同：提问 +1、调用 +2、日账 +500、登录 +1（仅登录）
+    assert env.store.get_questions(TODAY) == 1
+    assert env.store.count_calls(TODAY) == 2
+    assert env.store.get_used(TODAY, "user1") == 500
+    assert env.store.get_total(TODAY) == 500
+    assert env.store.get_logins(TODAY) == 2  # 两个客户端各登录一次，轮次本身 +0
+    # 上游真的只收到 2 次请求（摘要 + 回答），attach 不产生任何上游请求
+    upstream_requests = env.upstream.requests()
+    assert [r["stream"] for r in upstream_requests] == [False, True]
+    attach_client.close()
+
+
+# ===================== SDK 重试独立记账 =====================
+
+
+def test_sdk_retry_recorded_as_separate_call(db_env):
+    """上游真的发出了第二次请求（SDK 重试）：answer 失败明细 + retry 明细。"""
+    env = db_env
+    env.upstream.plan["fail_stream_times"] = 1
+    env.upstream.plan["fail_stream_status"] = 500
+    client = _login(env)
+    events = _read_sse(env, client, {"message": "1+1=?", "mode": "解答模式"})
+    done = dict(events)["done"]
+    assert done["turn_total"] == 380  # 重试成功后的回答用量
+    # 调用明细：answer（第一次，失败）+ retry（第二次，成功）
+    assert env.store.count_calls(TODAY) == 2
+    rows = env.db.query_all(
+        "SELECT call_type, status, total_tokens FROM model_calls ORDER BY id"
+    )
+    assert [(r["call_type"], r["status"]) for r in rows] == [
+        ("answer", "failed"),
+        ("retry", "completed"),
+    ]
+    assert rows[0]["total_tokens"] is None  # 失败请求 token NULL
+    assert rows[1]["total_tokens"] == 380
+    assert env.store.get_total(TODAY) == 380
+    # 上游请求日志证实确实发出了第二次 HTTP 请求
+    stream_requests = [r for r in env.upstream.requests() if r["stream"]]
+    assert len(stream_requests) == 2
+    client.close()
+
+
+# ===================== 重启 Cookie / 停用 / 重置撤销 =====================
+
+
+def test_cookie_survives_app_restart(db_env):
+    """应用进程重启（全新 app 实例 + 同一数据库）：有效 Cookie 可继续用。"""
+    env = db_env
+    client = _login(env)
+    assert client.get(f"{env.base}/api/me").status_code == 200
+    # 重启：同一 runtime/db 上组装全新 app（会话在 MySQL，不在进程内存）
+    new_app = create_api_app(env.runtime)
+    with running_db_api(env.runtime, new_app) as new_base:
+        resp = client.get(f"{new_base}/api/me")
+        assert resp.status_code == 200
+        assert resp.json()["username"] == "user1"
+
+
+def test_disabled_account_old_session_fails(db_env):
+    env = db_env
+    client = _login(env)
+    assert client.get(f"{env.base}/api/me").status_code == 200
+    accounts_store.set_enabled(env.db, "user1", False)
+    resp = client.get(f"{env.base}/api/me")
+    assert resp.status_code == 401
+    # 停用后重新登录被拒
+    resp = client.post(
+        f"{env.base}/api/login", json={"username": "user1", "password": "db-pw-1"}
+    )
+    assert resp.status_code == 401
+
+
+def test_admin_reset_revokes_sessions_in_db_mode(db_env):
+    env = db_env
+    client = _login(env)
+    resp = client.post(
+        f"{env.base}/api/admin/reset-password",
+        json={"username": "user1", "new_password": "changed-pw"},
+    )
+    assert resp.status_code == 200
+    # 现行会话已撤销
+    assert client.get(f"{env.base}/api/me").status_code == 401
+    # 旧密码不能登录，新密码可以
+    assert (
+        client.post(
+            f"{env.base}/api/login", json={"username": "user1", "password": "db-pw-1"}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            f"{env.base}/api/login", json={"username": "user1", "password": "changed-pw"}
+        ).status_code
+        == 200
+    )
+
+
+# ===================== 中止/取消共用结算入口 =====================
+
+
+def test_abort_after_summary_settles_summary_tokens(db_env):
+    """摘要已报告 120、流式回答开始后取消：摘要经统一结算入口入账（原
+    call_id、明细与日账同事务），取消的回答保留明细、未知用量 NULL。"""
+    env = db_env
+    write_history_file(
+        env.runtime,
+        "user1",
+        [
+            {"role": "user", "content": "较早的问题一"},
+            {"role": "assistant", "content": "较早的回答一"},
+            {"role": "user", "content": "较早的问题二"},
+            {"role": "assistant", "content": "较早的回答二"},
+        ],
+    )
+    client = _login(env)
+    # SSE start 在摘要请求之前发出；读到首个 delta 说明摘要已完成、回答
+    # 已开始流式——此刻断连，保证摘要明细（120）已存在
+    head = _read_sse_head(
+        env,
+        client,
+        {"message": "1+2=?", "mode": "解答模式"},
+        n_events=2,
+    )
+    assert [name for name, _ in head] == ["start", "delta"]
+    client.close()
+
+    # 等待服务端完成中止结算
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if env.store.get_total(TODAY) == 120:
+            break
+        time.sleep(0.1)
+    assert env.store.get_total(TODAY) == 120
+    assert env.store.get_used(TODAY, "user1") == 120
+    assert env.store.get_questions(TODAY) == 1  # 提问数不受取消影响
+    rows = env.db.query_all(
+        "SELECT call_type, status, total_tokens, prompt_tokens FROM model_calls"
+        " ORDER BY id"
+    )
+    by_type = {r["call_type"]: r for r in rows}
+    assert by_type["summary"]["status"] == "completed"
+    assert by_type["summary"]["total_tokens"] == 120
+    assert by_type["answer"]["status"] == "cancelled"
+    assert by_type["answer"]["total_tokens"] is None
+    # 同一 call_id 重试结算不会重复加账
+    from core.call_accounting import TurnCallRecorder  # noqa: F401
+
+    calls = env.db.query_all("SELECT call_id FROM model_calls")
+    assert len({r["call_id"] for r in calls}) == len(calls)
+
+
+def test_question_write_failure_rejects_before_model_call(db_env, monkeypatch):
+    """提问事件写失败（严格口径）：调用模型前返回明确 SSE 错误，上游零请求。"""
+    env = db_env
+
+    def _boom(date, account):
+        raise RuntimeError("模拟提问事件写失败")
+
+    monkeypatch.setattr(env.store, "add_question", _boom)
+    client = _login(env)
+    events = _read_sse(env, client, {"message": "1+1=?", "mode": "解答模式"})
+    kinds = [name for name, _ in events]
+    assert kinds == ["rejected"]
+    rejected = dict(events)["rejected"]
+    assert rejected["status"] == "question_record_failed"
+    assert "提问记录" in rejected["message"]
+    # 上游零请求、无明细、无提问记录、无日账
+    assert env.upstream.requests() == []
+    assert env.store.count_calls(TODAY) == 0
+    assert env.store.get_questions(TODAY) == 0
+    assert env.store.get_total(TODAY) == 0
+    client.close()
+
+
+def test_profile_updates_reflect_immediately(db_env):
+    """在线更新显示名/学段后，/api/me 与聊天默认学段立即读库生效。"""
+    from core.db import accounts_store
+
+    env = db_env
+    client = _login(env)
+    me = client.get(f"{env.base}/api/me").json()
+    assert me["display_name"] == "一号" and me["level"] == "高中"
+
+    assert accounts_store.update_profile(
+        env.db, "user1", display_name="新名字", level="大学"
+    )
+    me = client.get(f"{env.base}/api/me").json()
+    assert me["display_name"] == "新名字" and me["level"] == "大学"
+
+    # 管理员统计账号清单同样实时（display_name 已更新）
+    stats = client.get(f"{env.base}/api/admin/stats").json()
+    target = next(a for a in stats["accounts"] if a["username"] == "user1")
+    assert target["display_name"] == "新名字"

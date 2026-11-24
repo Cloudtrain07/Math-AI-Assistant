@@ -1,6 +1,11 @@
 
 from core import message_builder
 from core import dialogue_state
+from core.call_accounting import (
+    CALL_TYPE_ANSWER,
+    CALL_TYPE_RETRY,
+)
+from core.db.errors import DatabaseError
 from core.llm_client import TurnAborted
 from core.math_format import normalize_math_text
 from core.vision_client import image_to_data_url
@@ -11,6 +16,7 @@ from core.usage import (
     record_usage,
     check_daily_quota,
 )
+from core.ui_text import QUESTION_RECORD_FAILED_MSG
 from core.usage_store import DailyUsageReadError
 
 def build_continue_message(history: list[dict], image_note: str) -> str | None:
@@ -41,15 +47,22 @@ def prepare_api_messages(
     mode_changed: bool,
     max_history_messages: int | None,
     turn_abort=None,
+    call_recorder=None,
 ) -> list[dict]:
     """准备发送给 API 的消息列表。
 
     turn_abort 透传给摘要压缩：用户停止/断连时取消在途摘要请求。
+    call_recorder 透传给摘要压缩：摘要请求登记一条上游调用明细。
     """
     summary = ""
     if max_history_messages is not None and len(history) > max_history_messages:
         summary = history_compressor.get_summary(
-            username, history, max_history_messages, active_client, turn_abort
+            username,
+            history,
+            max_history_messages,
+            active_client,
+            turn_abort,
+            call_recorder=call_recorder,
         )
     return message_builder.to_api_messages(
         history,
@@ -73,12 +86,15 @@ def stream_reply(
     max_tokens: int | None = None,
     max_wait_seconds: int | float | None = None,
     turn_abort=None,
+    call_recorder=None,
 ):
     """调用模型，并在每次收到片段后交出当前的累计结果。
 
     max_tokens / max_wait_seconds 为网页覆盖值（None 表示沿用配置）。
     turn_abort 为消费端中止句柄：仅当客户端声明支持（supports_turn_abort）
     时注入，假客户端等其余实现不受影响。
+    call_recorder 为调用明细收集器：仅当客户端声明支持
+    （supports_call_accounting）时注入——假客户端不发起上游请求，无明细。
     """
     answer = ""
     reasoning_text = ""
@@ -96,6 +112,10 @@ def stream_reply(
         active_client, "supports_turn_abort", False
     ):
         stream_kwargs["abort"] = turn_abort
+    if call_recorder is not None and getattr(
+        active_client, "supports_call_accounting", False
+    ):
+        stream_kwargs["call_recorder"] = call_recorder
 
     for piece, reasoning_piece, chunk_usage, finish_reason in (
         active_client.chat_stream_with_usage(messages, **stream_kwargs)
@@ -237,7 +257,7 @@ def record_daily_usage(
     daily_usage_store,
     event_logger,
 ) -> dict:
-    """记录每日用量，返回累计数字和处理状态；失败不重试。"""
+    """记录每日用量（无明细场景），返回累计数字和处理状态；失败不重试。"""
     try:
         daily_used = daily_usage_store.add_usage(date, username, turn_total)
     except Exception as exc:
@@ -271,6 +291,58 @@ def record_daily_usage(
         "global_used": global_used,
         "status": "recorded",
     }
+
+
+def settle_turn_calls(
+    date: str,
+    username: str,
+    records: list,
+    *,
+    daily_usage_store,
+    event_logger,
+) -> dict | None:
+    """结算本轮调用明细与日账（同一事务），失败重试沿用原 call_id。
+
+    存储具备 settle_turn 能力（数据库模式）时：明细 + 账号/全局日账在同一
+    事务提交；事务失败重试一次，call_id 唯一键保证重复提交只记一笔，且
+    结算重试绝不再次调用模型。无明细或存储不支持时退回旧的单笔记录路径。
+    """
+    settle = getattr(daily_usage_store, "settle_turn", None)
+    if settle is None or not records:
+        return None
+    last_error: Exception | None = None
+    for _attempt in range(2):
+        try:
+            return settle(date, username, records)
+        except Exception as exc:
+            last_error = exc
+            event_logger.log_access_event(
+                "调用明细结算失败",
+                f"账号={username}",
+                f"错误={exc.__class__.__name__}",
+            )
+    event_logger.log_access_event(
+        "每日用量记录失败",
+        f"账号={username}",
+        f"错误={last_error.__class__.__name__ if last_error else 'Unknown'}",
+    )
+    return {
+        "daily_used": None,
+        "global_used": None,
+        "status": "record_failed",
+    }
+
+
+def mark_interrupted_estimate(records: list, answer: str) -> None:
+    """中断回答的估算口径落到明细：沿用 settle_reply_usage 的触发条件，
+    在尚无接口用量的回答侧明细上标记来源 estimated。"""
+    answer_side = [
+        record
+        for record in records
+        if record.call_type in (CALL_TYPE_ANSWER, CALL_TYPE_RETRY)
+    ]
+    if answer_side:
+        answer_side[-1].set_estimated_total(estimate_tokens(answer))
 
 
 def _save_answer_history(
@@ -312,8 +384,13 @@ def finish_chat_turn(
     event_logger,
     truncated: bool = False,
     error: Exception | None = None,
+    call_recorder=None,
 ) -> dict:
-    """处理聊天收尾，保留正常与异常情况下的保存顺序。"""
+    """处理聊天收尾，保留正常与异常情况下的保存顺序。
+
+    调用明细结算：明细与账号、全局日账在同一事务提交（数据库模式）；
+    无明细（假客户端/JSON 模式）时沿用旧的单笔记录路径。
+    """
     final_history = history
     save_status = None
 
@@ -342,8 +419,27 @@ def finish_chat_turn(
             partial=bool(answer),
         )
 
+    settled_result: dict | None = None
+    if call_recorder is not None and call_recorder.records:
+        # 中断回答且无接口用量时，估算口径同步落到回答侧明细
+        if error is not None and usage is None and answer:
+            mark_interrupted_estimate(call_recorder.records, answer)
+        settled_result = settle_turn_calls(
+            date,
+            username,
+            list(call_recorder.records),
+            daily_usage_store=daily_usage_store,
+            event_logger=event_logger,
+        )
+
     daily_result = None
-    if turn_total is not None:
+    if settled_result is not None and (
+        settled_result.get("added_tokens") or turn_total is not None
+    ):
+        # 明细结算口径：日账结果随明细展示（含取消轮次已报告的摘要部分、
+        # 总量未知但输入输出已知的推导部分）
+        daily_result = settled_result
+    elif settled_result is None and turn_total is not None:
         daily_result = record_daily_usage(
             date=date,
             username=username,
@@ -351,15 +447,18 @@ def finish_chat_turn(
             daily_usage_store=daily_usage_store,
             event_logger=event_logger,
         )
+
+    if daily_result is not None:
         daily_used = daily_result["daily_used"]
         global_used = daily_result["global_used"]
+        tokens_label = "未知" if turn_total is None else turn_total
 
         if error is None and answer and daily_used is not None:
             if global_used is not None:
                 event_logger.log_access_event(
                     "回复",
                     f"账号={username}",
-                    f"tokens={turn_total}",
+                    f"tokens={tokens_label}",
                     f"本账号={daily_used}",
                     f"全局={global_used}",
                 )
@@ -367,7 +466,7 @@ def finish_chat_turn(
                 event_logger.log_access_event(
                     "回复",
                     f"账号={username}",
-                    f"tokens={turn_total}",
+                    f"tokens={tokens_label}",
                     f"本账号={daily_used}",
                 )
 
@@ -410,6 +509,10 @@ def finish_chat_turn(
             truncated=truncated,
         )
 
+    # 结算路径已走完（或明确决定不写明细）：中止补记不再重复处理
+    if call_recorder is not None:
+        call_recorder.mark_settled()
+
     return {
         "history": final_history,
         "usage_state": new_usage_state,
@@ -440,6 +543,7 @@ def generate_reply(
     max_output_tokens: int | None = None,
     max_wait_seconds: int | None = None,
     turn_abort=None,
+    call_recorder=None,
     active_client,
     history_compressor,
     history_store,
@@ -450,6 +554,7 @@ def generate_reply(
 
     turn_abort 为消费端中止句柄：中止（停止/断连）不走错误收尾，
     原样上抛交由外层 finally 释放 busy 与图片状态。
+    call_recorder 为本轮调用明细收集器，贯穿摘要与回答两条请求路径。
     """
     reply = {
         "answer": "",
@@ -473,6 +578,7 @@ def generate_reply(
             mode_changed=mode_changed,
             max_history_messages=max_history_messages,
             turn_abort=turn_abort,
+            call_recorder=call_recorder,
         )
 
         # 摘要期间消费端已中止（停止/断连）：不再发出主回答请求，
@@ -489,6 +595,7 @@ def generate_reply(
             max_tokens=max_output_tokens,
             max_wait_seconds=max_wait_seconds,
             turn_abort=turn_abort,
+            call_recorder=call_recorder,
         ):
             yield {"type": "stream", "reply": reply}
 
@@ -510,6 +617,7 @@ def generate_reply(
         event_logger=event_logger,
         truncated=reply["truncated"],
         error=error,
+        call_recorder=call_recorder,
     )
 
     yield {"type": "final", "reply": reply, "result": result}
@@ -599,7 +707,7 @@ def prepare_chat_turn(
     try:
         daily_used = daily_usage_store.get_used(date, username)
         global_used = daily_usage_store.get_total(date)
-    except DailyUsageReadError:
+    except (DailyUsageReadError, DatabaseError):
         event_logger.log_access_event(
             "额度检查失败", f"账号={username}"
         )
@@ -638,8 +746,19 @@ def prepare_chat_turn(
         f"长度={len(message)}",
     )
     try:
-        daily_usage_store.add_question(date)
-    except Exception:
+        daily_usage_store.add_question(date, username)
+    except Exception as exc:
+        # 数据库模式（严格口径）：提问计数缺失时不得继续调用模型，在受理点
+        # 拒绝本轮；JSON 模式沿用旧行为：记日志后继续
+        if getattr(daily_usage_store, "strict_question_accounting", False):
+            event_logger.log_access_event(
+                "提问次数记录失败",
+                f"账号={username}",
+                f"错误={exc.__class__.__name__}",
+            )
+            result["status"] = "question_record_failed"
+            result["reject_message"] = QUESTION_RECORD_FAILED_MSG
+            return result
         event_logger.log_access_event(
             "提问次数记录失败", f"账号={username}"
         )
@@ -714,11 +833,13 @@ def run_chat_turn(
     max_output_tokens: int | None = None,
     max_wait_seconds: int | None = None,
     turn_abort=None,
+    call_recorder=None,
 ):
     """从原始提问开始，交出拒绝、准备完成、流式和最终事件。
 
     turn_token 语义同 prepare_chat_turn：缺省由核心自取，传入则复用。
     turn_abort 为消费端中止句柄，透传给 generate_reply（None 表示无通道）。
+    call_recorder 为本轮调用明细收集器（None 表示不记账）。
     """
     prepared = prepare_chat_turn(
         message=message,
@@ -773,6 +894,7 @@ def run_chat_turn(
         max_output_tokens=max_output_tokens,
         max_wait_seconds=max_wait_seconds,
         turn_abort=turn_abort,
+        call_recorder=call_recorder,
     ):
         event["turn"] = prepared
         yield event

@@ -1169,7 +1169,7 @@ async function onClearClick() {
             />
           </label>
           <p class="panel-hint">
-            以上两项留空沿用服务器配置，只作用于接下来的发送与继续生成，刷新后复位；试用更长输出可填 48000。
+            两项留空沿用服务器配置，填写后用于发送与继续生成，刷新后复位。最大输出 token 可填 {{ OUTPUT_TOKENS_BOUNDS.min }}–{{ OUTPUT_TOKENS_BOUNDS.max }}。
           </p>
         </div>
       </details>

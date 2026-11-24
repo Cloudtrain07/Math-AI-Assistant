@@ -40,12 +40,15 @@ class HistoryCompressor:
         window_size: int,
         client,
         turn_abort=None,
+        call_recorder=None,
     ) -> str:
         """返回该账号当前应注入的压缩摘要；没有可压缩内容时返回空串。
 
         history 应为已经包含本轮用户消息的完整消息列表。
         turn_abort 为消费端中止句柄：用户停止/断连时取消在途摘要请求，
         摘要失败照常回退本地摘要。
+        call_recorder 为本轮调用明细收集器：摘要请求登记一条 summary
+        明细（缓存命中与本地回退不产生上游调用，因此没有明细）。
         """
         if not history or window_size <= 0:
             return ""
@@ -57,7 +60,9 @@ class HistoryCompressor:
 
         # 在锁外调用模型，避免长压缩阻塞其他账号的摘要读取
         new_messages = history[state["count"]:old_count]
-        summary = self._summarize(client, state["summary"], new_messages, turn_abort)
+        summary = self._summarize(
+            client, state["summary"], new_messages, turn_abort, call_recorder
+        )
         if not summary:
             summary = self._fallback_summary(new_messages)
 
@@ -69,12 +74,17 @@ class HistoryCompressor:
         return summary
 
     def _summarize(
-        self, client, existing_summary: str, messages: list[dict], turn_abort=None
+        self,
+        client,
+        existing_summary: str,
+        messages: list[dict],
+        turn_abort=None,
+        call_recorder=None,
     ) -> str:
         complete_fn = getattr(client, "complete", None)
         if complete_fn is None:
             return ""
-        # 消费端已中止（停止/断连）：不再发出摘要请求
+        # 消费端已中止（停止/断连）：不再发出摘要请求（也不产生上游明细）
         if turn_abort is not None and turn_abort.event.is_set():
             return ""
         parts = []
@@ -87,9 +97,13 @@ class HistoryCompressor:
                 content = str(msg.get("content") or "")[:800]
                 parts.append(f"{role}：{content}")
         complete_kwargs: dict = {"thinking": False, "max_tokens": 600}
-        # 中止句柄仅注入声明支持的客户端（假实现等其余实现不受影响）
+        # 中止句柄与调用明细仅注入声明支持的客户端（假实现等其余实现不受影响）
         if turn_abort is not None and getattr(client, "supports_turn_abort", False):
             complete_kwargs["abort"] = turn_abort
+        if call_recorder is not None and getattr(
+            client, "supports_call_accounting", False
+        ):
+            complete_kwargs["call_recorder"] = call_recorder
         try:
             text = complete_fn(
                 [

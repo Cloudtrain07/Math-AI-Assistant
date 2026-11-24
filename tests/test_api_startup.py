@@ -17,6 +17,7 @@ import threading
 import time
 from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -220,6 +221,7 @@ with tempfile.TemporaryDirectory(prefix="maa-api-boundary-") as _tmp:
         providers_file=tmp / "missing.providers.json",
         accounts_path=accounts_path,
         data_dir=tmp / "data",
+        database_from_env=False,  # 隔离子进程显式选择 JSON 模式
     )
     app = api.create_api_app(runtime, frontend_dir=None)
 
@@ -669,6 +671,32 @@ def test_two_runtimes_keep_backup_and_address_apart(tmp_path, env):
 
 
 # ===================== 启动入口与退出清理 =====================
+
+
+@pytest.mark.parametrize("matches_app", [True, False])
+def test_launcher_opens_only_a_running_math_assistant(monkeypatch, matches_app):
+    app_html = "<title>数学学习 AI 助手</title>" if matches_app else "<title>其他服务</title>"
+    page = Mock(status=200)
+    page.read.return_value = app_html.encode()
+    auth = Mock(status=401)
+    auth.read.return_value = json.dumps({"detail": "未登录或会话已过期"}).encode()
+    connection = Mock()
+    connection.getresponse.side_effect = [page, auth]
+    monkeypatch.setattr(api, "_port_is_listening", lambda host, port: True)
+    monkeypatch.setattr(api.http.client, "HTTPConnection", Mock(return_value=connection))
+    monkeypatch.setenv("AUTO_OPEN_BROWSER", "true")
+    browser = Mock()
+    monkeypatch.setattr(api.webbrowser, "open", browser)
+
+    if matches_app:
+        monkeypatch.setattr(sys, "argv", ["api.py", "--host", "0.0.0.0", "--reuse-running-app"])
+        monkeypatch.setattr(api, "_build_runtime_for_args", Mock(side_effect=AssertionError))
+        api.main()
+        browser.assert_called_once_with("http://127.0.0.1:8000")
+    else:
+        assert not api._open_running_app("0.0.0.0", 8000, no_browser=False)
+        browser.assert_not_called()
+    connection.close.assert_called_once()
 
 
 def test_main_port_occupied_fails_before_serving(tmp_path, env, monkeypatch):

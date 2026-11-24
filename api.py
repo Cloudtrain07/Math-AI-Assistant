@@ -8,12 +8,27 @@ core.login（校验+日志+登录计数唯一入口）与 core.ui_text（共用�
 用量/错误格式化）；旧 Gradio 界面已退役，本层不导入 app 或 gradio。
 
 身份与会话：
-- 复用 core.accounts.check_login（经 core.login.verify_login，
+- JSON 模式复用 core.accounts.check_login（经 core.login.verify_login，
   含访问日志与登录计数）；
-- 会话为服务端内存 token（secrets.token_urlsafe），经 HttpOnly + SameSite=Lax
-  Cookie 下发，进程重启即失效需重新登录；不引入数据库；
+- 数据库模式（配置 MAA_DB_* 后）登录、当前用户、账号资料与管理员重置
+  全部走 MySQL：成功登录在同一事务里创建会话并记一次登录；会话保存令牌
+  摘要、所属账号与 UTC 到期时间，应用重启后有效 Cookie 可继续使用，
+  退出撤销当前会话，停用账号的旧会话鉴权失败，重置密码与撤销该账号旧
+  会话同事务提交；
+- 会话令牌经 HttpOnly + SameSite=Lax Cookie 下发；数据库只保存其 SHA256
+  摘要；
 - 写请求做同源校验（浏览器 POST 带 Origin 时必须与 Host 一致），
   配合 SameSite=Lax 覆盖跨站风险；不开放 CORS，不信任转发头。
+
+数据库与用量记账：
+- 数据库不可用时给出脱敏的启动、HTTP 或 SSE 错误（不含凭据与驱动原文），
+  且禁止回写旧账号和用量 JSON；
+- 模型调用记账（core.call_accounting）：在原业务受理点记一次提问；在实际
+  发起上游请求的边界为每次请求分配独立 call_id，回答、摘要和 SDK 真正
+  发送的重试请求分别记账；调用明细与账号、全局日账在同一事务提交，结算
+  失败重试沿用原 call_id，禁止在结算重试时再次调用模型，同一 call_id
+  重复提交只记一笔；已发出但失败或取消的请求仍保留明细（中止路径在
+  本层 finally 补记，不动日账）。
 
 聊天状态归属：
 - 历史、阶段、会话累计用量按账号保存在服务端 ChatRegistry，浏览器不可伪造；
@@ -62,13 +77,16 @@ core.login（校验+日志+登录计数唯一入口）与 core.ui_text（共用�
   （Forwarded / X-Forwarded-* / X-Real-IP / Via）+ Host 头为回环 +
   Origin（浏览器写请求携带时）为回环。任一不满足一律 403；
 - 统计接口读取失败返回 503 错误，不返回伪装成正常的全零数据；
-- 重置密码复用 core.accounts.reset_password，成功后重载 runtime.accounts
-  并记录审计日志；接口不返回也不记录任何密码；
+- 重置密码：数据库模式复用 core.db.sessions_store.reset_password_and_
+  revoke_sessions（与撤销该账号旧会话同事务提交，并发登录经账号行
+  FOR UPDATE 串行化）；JSON 模式复用 core.accounts.reset_password 并
+  同步撤销内存会话；成功后重载 runtime.accounts 并记录审计日志；
+  接口不返回也不记录任何密码；
 - 局限（如实说明）：不设置转发头且不改写 Host 的同机反向代理在应用层
   无法与真实本机用户区分，此类部署需在部署侧保证（不要在回环上挂无
   转发头的代理）；
-- 会话策略：重置密码不使现有会话失效（会话 token 与密码无关），
-  旧密码不能再建立新会话；不提供"踢出所有设备"。
+- 会话策略：重置密码会使该账号现有会话失效（需重新登录），旧密码不能
+  再建立新会话；不提供"踢出所有设备"之外的额外设备管理。
 
 启动边界：
 - 导入本模块与 create_api_app(runtime) 都不启动服务、备份线程或浏览器，
@@ -88,6 +106,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import http.client
 import io
 import json
 import os
@@ -123,7 +142,9 @@ from core.access import (
 )
 from core.accounts import load_accounts, reset_password
 from core.backup import BACKUP_FAILED, BackupResult, daily_backup_loop, prune_backups, run_backup
-from core.login import verify_login
+from core.call_accounting import TurnCallRecorder
+from core.db.errors import DatabaseError
+from core.login import login_db, verify_login
 from core.llm_client import TurnAbort, TurnAborted
 from core.prompts import MODE_ANSWER, MODE_INTERACTIVE
 from core.providers import get_model_thinking_capability, get_provider_supports_thinking
@@ -143,7 +164,6 @@ from core.ui_text import (
     friendly_error,
 )
 from core.usage import format_cumulative, new_usage_state, turn_speed_fields, get_usage_part
-from core.usage_store import DailyUsageReadError
 from core.vision_client import MAX_IMAGE_BYTES, SUPPORTED_EXTS
 
 APP_ROOT = Path(__file__).resolve().parent
@@ -171,7 +191,7 @@ REASONING_EFFORTS = ("low", "high", "max")
 # 模型或引擎自身的额度与上下文上限以服务商返回为准（运行时给出可读提示）。
 # 与前端 webLimits.ts 中的范围常量保持一致
 WEB_MIN_OUTPUT_TOKENS = 100
-WEB_MAX_OUTPUT_TOKENS = 200_000
+WEB_MAX_OUTPUT_TOKENS = 600_000
 WEB_MIN_WAIT_SECONDS = 15
 WEB_MAX_WAIT_SECONDS = 7200
 
@@ -211,6 +231,53 @@ class SessionStore:
             return
         with self._lock:
             self._sessions.pop(token, None)
+
+    def revoke_user(self, username: str) -> None:
+        """撤销指定账号的全部现行会话（JSON 模式重置密码后调用）。"""
+        with self._lock:
+            stale = [token for token, (user, _) in self._sessions.items() if user == username]
+            for token in stale:
+                del self._sessions[token]
+
+
+class DbSessionStore:
+    """数据库会话（core.db.sessions_store 的 API 层适配）：同接口可替换。
+
+    - token 只保存 SHA256 摘要；鉴权同时校验未撤销、未过期与账号未停用；
+    - 进程重启后有效 Cookie 仍可继续使用（状态在 MySQL）；
+    - 数据库不可用时抛脱敏 DatabaseError，由请求边界转成 503；
+    - create 仅补齐接口（不记登录计数）：登录计数只经由登录事务增加。
+    """
+
+    def __init__(self, db, ttl_seconds: int = SESSION_TTL_SECONDS) -> None:
+        self._db = db
+        self._ttl = ttl_seconds
+
+    def create(self, username: str) -> str:
+        from core.db.sessions_store import create_session
+
+        token = secrets.token_urlsafe(32)
+        expires = (
+            datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+            + datetime.timedelta(seconds=self._ttl)
+        )
+        create_session(self._db, token, username, expires)
+        return token
+
+    def get(self, token: str | None) -> str | None:
+        from core.db.sessions_store import get_session_username
+
+        return get_session_username(self._db, token)
+
+    def drop(self, token: str | None) -> None:
+        from core.db.sessions_store import revoke_session
+
+        revoke_session(self._db, token)
+
+    def revoke_user(self, username: str) -> None:
+        from core.db.sessions_store import revoke_account_sessions
+
+        revoke_account_sessions(self._db, username)
 
 
 class TempImageStore:
@@ -582,6 +649,28 @@ def _session_cookie(request: Request) -> str | None:
     return request.cookies.get(SESSION_COOKIE)
 
 
+def app_account_reader(runtime: AppRuntime, username: str) -> dict | None:
+    """供核心设置解析使用的账号资料读取：数据库模式实时读库。
+
+    读取失败返回 None（走缺省学段），不在设置解析层抛 503。
+    """
+    if runtime.database is not None:
+        from core.db import accounts_store
+
+        try:
+            return accounts_store.get_public_account(runtime.database, username)
+        except DatabaseError:
+            return None
+    return next((a for a in runtime.accounts if a["username"] == username), None)
+
+
+def accounts_store_list(db) -> list[dict]:
+    """管理员统计的账号清单实时读取（失败由调用方统一按 503 处理）。"""
+    from core.db import accounts_store
+
+    return accounts_store.list_accounts(db)
+
+
 def _request_is_https(request: Request) -> bool:
     """请求传输层是否为 HTTPS（决定会话 Cookie 是否带 Secure）。
 
@@ -594,8 +683,14 @@ def _request_is_https(request: Request) -> bool:
 
 
 def _current_user(request: Request) -> str:
-    sessions: SessionStore = request.app.state.sessions
-    username = sessions.get(_session_cookie(request))
+    sessions = request.app.state.sessions
+    try:
+        username = sessions.get(_session_cookie(request))
+    except DatabaseError:
+        # 会话校验依赖数据库时不可用要明确说 503，不能伪装成 401 未登录
+        raise HTTPException(
+            status_code=503, detail="会话服务暂时不可用，请稍后重试"
+        ) from None
     if username is None:
         raise HTTPException(status_code=401, detail="未登录或会话已过期")
     return username
@@ -762,14 +857,9 @@ def _resolve_turn_settings(runtime: AppRuntime, username: str, body: TurnSetting
             raise HTTPException(status_code=400, detail="无效的学段")
         level = body.level
     else:
-        account_level = next(
-            (
-                a.get("level")
-                for a in runtime.accounts
-                if a["username"] == username
-            ),
-            None,
-        )
+        # 数据库模式实时读库：在线更新学段后，下一次发送即生效
+        account = app_account_reader(runtime, username)
+        account_level = account.get("level") if account else None
         level = account_level if account_level in LEVELS else "高中"
 
     if runtime.ui_providers:
@@ -951,6 +1041,7 @@ def chat_event_stream(
     turn_abort: TurnAbort | None = None,
     start_lock=None,
     preview_store=None,
+    call_recorder: TurnCallRecorder | None = None,
 ):
     """核心 run_chat_turn 事件 → SSE 文本流（同步生成器，Starlette 线程池执行）。
 
@@ -967,7 +1058,15 @@ def chat_event_stream(
     状态（fresh=True），交给核心 route_image_for_turn 判定附图 / 旧图丢弃 /
     不支持视觉拒绝——不复制任何图片业务逻辑；轮次结束（含被拒、断连关闭
     生成器）后经 sync_image_state 写回并清理被替换或被丢弃的临时文件。
+
+    调用明细记账：每轮一个 TurnCallRecorder（event_date 为业务受理日期），
+    随 run_chat_turn 进入核心；正常完成的结算在核心收尾事务内提交，
+    中止/断连路径在本层 finally 补记已发出的请求明细（只写明细不动日账）。
     """
+    if call_recorder is None:
+        call_recorder = TurnCallRecorder(
+            username=username, event_date=datetime.date.today().isoformat()
+        )
     if start_lock is None:
         turn = registry.begin_turn(runtime, username)
     else:
@@ -1057,6 +1156,7 @@ def chat_event_stream(
             max_output_tokens=resolved["max_output_tokens"],
             max_wait_seconds=resolved["max_wait_seconds"],
             turn_abort=turn_abort,
+            call_recorder=call_recorder,
         ):
             event_type = event["type"]
             turn = event["turn"]
@@ -1151,6 +1251,10 @@ def chat_event_stream(
         # 取消上游；此处 finally 释放 busy 与图片状态，不作为模型错误
         return
     finally:
+        # 中止/取消与正常完成共用同一结算入口：已发生的调用保留原 call_id，
+        # 明细与可计入的 token（如已报告的摘要）在同一事务提交，未知用量
+        # 保留 NULL；正常完成的轮次在核心收尾事务已提交，按 settled 跳过
+        _settle_unsettled_calls(runtime, call_recorder)
         # 写回核心给出的图片状态（被拒、断连、异常路径同样适用）；
         # 期间被清空则 epoch 已变，写回自动放弃，临时文件由清空删除
         if preview_id and preview_store is not None and start_lock is not None:
@@ -1161,6 +1265,35 @@ def chat_event_stream(
                 username, state, start_epoch, prepared["image_state"]
             )
         registry.release(username)
+
+
+def _settle_unsettled_calls(runtime: AppRuntime, call_recorder: TurnCallRecorder | None) -> None:
+    """中止/取消路径的统一结算（数据库模式；JSON 模式无明细表，直接跳过）。
+
+    复用 core.chat_service.settle_turn_calls（唯一结算入口）：同一事务提交
+    明细与可计入 token（取消轮次中已报告的摘要照常入账），call_id 幂等，
+    结算重试不重发模型请求。失败只记访问日志（异常类型名），不影响 busy
+    释放与图片状态写回。
+    """
+    if call_recorder is None or call_recorder.settled or not call_recorder.records:
+        return
+    try:
+        chat_service.settle_turn_calls(
+            call_recorder.event_date,
+            call_recorder.username,
+            list(call_recorder.records),
+            daily_usage_store=runtime.daily_usage_store,
+            event_logger=runtime.event_logger,
+        )
+    except Exception as exc:
+        try:
+            runtime.event_logger.log_access_event(
+                "中止结算失败", f"类型={type(exc).__name__}"
+            )
+        except Exception:
+            pass
+    finally:
+        call_recorder.mark_settled()
 
 
 class ClosingStreamingResponse(StreamingResponse):
@@ -1444,7 +1577,13 @@ def create_api_app(
         openapi_url=None,
     )
     app.state.runtime = runtime
-    app.state.sessions = sessions if sessions is not None else SessionStore()
+    if sessions is not None:
+        app.state.sessions = sessions
+    elif runtime.database is not None:
+        # 数据库模式：会话状态在 MySQL，重启后有效 Cookie 仍可继续使用
+        app.state.sessions = DbSessionStore(runtime.database)
+    else:
+        app.state.sessions = SessionStore()
     if image_store is None:
         image_store = TempImageStore(Path(runtime.data_dir) / "temp_images")
     app.state.image_store = image_store
@@ -1459,10 +1598,30 @@ def create_api_app(
     @app.post("/api/login", dependencies=[Depends(_same_origin)])
     def login(body: LoginBody, request: Request, response: Response):
         username = body.username.strip()
-        ok = verify_login(runtime, username, body.password)
-        if not ok:
-            raise HTTPException(status_code=401, detail="用户名或密码不正确")
-        token = app.state.sessions.create(username)
+        if runtime.database is not None:
+            # 数据库模式：凭据校验 + 会话创建 + 登录计数在同一事务；
+            # 数据库不可用时给出脱敏 503，不做任何 JSON 回退
+            try:
+                result = login_db(runtime, username, body.password)
+            except DatabaseError:
+                raise HTTPException(
+                    status_code=503, detail="登录服务暂时不可用，请稍后重试"
+                ) from None
+            if result is None:
+                raise HTTPException(status_code=401, detail="用户名或密码不正确")
+            token = result["token"]
+            display_name = result["display_name"] or username
+            level = result["level"] if result["level"] in LEVELS else "高中"
+        else:
+            ok = verify_login(runtime, username, body.password)
+            if not ok:
+                raise HTTPException(status_code=401, detail="用户名或密码不正确")
+            token = app.state.sessions.create(username)
+            account = next(
+                (a for a in runtime.accounts if a["username"] == username), None
+            )
+            display_name = account.get("display_name") if account else username
+            level = account.get("level") if account else "高中"
         response.set_cookie(
             SESSION_COOKIE,
             token,
@@ -1472,30 +1631,46 @@ def create_api_app(
             path="/",
             secure=_request_is_https(request),
         )
-        account = next(
-            (a for a in runtime.accounts if a["username"] == username), None
-        )
         return {
             "username": username,
-            "display_name": account.get("display_name") if account else username,
-            "level": account.get("level") if account else "高中",
+            "display_name": display_name,
+            "level": level,
             "local_admin": _is_local_admin_request(request),
         }
 
     @app.post("/api/logout", dependencies=[Depends(_same_origin)])
     def logout(request: Request, response: Response):
-        app.state.sessions.drop(_session_cookie(request))
+        try:
+            app.state.sessions.drop(_session_cookie(request))
+        except DatabaseError:
+            # 撤销失败不能伪装成已退出：保留 Cookie 让用户重试
+            raise HTTPException(
+                status_code=503, detail="退出暂时未完成，请稍后重试"
+            ) from None
         # 与下发时的 Secure 保持同一口径，避免跨 HTTP/HTTPS 场景删不掉会话
         response.delete_cookie(
             SESSION_COOKIE, path="/", secure=_request_is_https(request)
         )
         return {"ok": True}
 
-    @app.get("/api/me")
-    def me(request: Request, username: str = Depends(_current_user)):
-        account = next(
+    def _account_for(username: str) -> dict | None:
+        """账号资料：数据库模式实时读库（在线更新立即生效），JSON 模式用快照。"""
+        if runtime.database is not None:
+            from core.db import accounts_store
+
+            try:
+                return accounts_store.get_public_account(runtime.database, username)
+            except DatabaseError:
+                raise HTTPException(
+                    status_code=503, detail="账号服务暂时不可用，请稍后重试"
+                ) from None
+        return next(
             (a for a in runtime.accounts if a["username"] == username), None
         )
+
+    @app.get("/api/me")
+    def me(request: Request, username: str = Depends(_current_user)):
+        account = _account_for(username)
         return {
             "username": username,
             "display_name": account.get("display_name") if account else username,
@@ -1730,6 +1905,11 @@ def create_api_app(
             per_account = store.get_account_usage(today)
             logins = store.get_logins(today)
             questions = store.get_questions(today)
+            if rt.database is not None:
+                # 数据库模式：账号清单以当前 MySQL 数据为准
+                accounts_snapshot = accounts_store_list(rt.database)
+            else:
+                accounts_snapshot = rt.accounts
         except Exception as exc:
             # 诊断日志只记异常类型名：异常消息可能含内部路径、Key 等敏感信息
             try:
@@ -1754,7 +1934,7 @@ def create_api_app(
                     "enabled": bool(a.get("enabled", True)),
                     "used": int(per_account.get(a["username"], 0) or 0),
                 }
-                for a in rt.accounts
+                for a in accounts_snapshot
             ],
         }
 
@@ -1763,10 +1943,12 @@ def create_api_app(
         body: AdminResetPasswordBody,
         username: str = Depends(_require_local_admin),
     ):
-        """本机管理员重置指定账号的密码（复用 core.accounts.reset_password）。
+        """本机管理员重置指定账号的密码。
 
-        成功后重载 runtime.accounts 保持清单一致，并记录审计日志；
-        请求与响应、日志都不包含旧密码或新密码。
+        数据库模式：密码更新与撤销该账号全部现行会话在同一事务提交
+        （并发登录经账号行锁串行化）；JSON 模式：更新文件后同步撤销内存
+        会话。成功后重载 runtime.accounts 并记录审计日志；请求与响应、
+        日志都不包含旧密码或新密码。
         """
         rt = app.state.runtime
         account_name = body.username.strip()
@@ -1774,9 +1956,26 @@ def create_api_app(
             raise HTTPException(status_code=400, detail="请选择要重置的账号")
         if not body.new_password.strip():
             raise HTTPException(status_code=400, detail="新密码不能为空")
-        if not reset_password(account_name, body.new_password, path=rt.accounts_path):
-            raise HTTPException(status_code=404, detail="账号不存在，请刷新后重试")
-        rt.accounts = load_accounts(rt.accounts_path)
+        if rt.database is not None:
+            from core.db import accounts_store
+            from core.db.sessions_store import reset_password_and_revoke_sessions
+
+            try:
+                reset_ok = reset_password_and_revoke_sessions(
+                    rt.database, account_name, body.new_password
+                )
+            except DatabaseError:
+                raise HTTPException(
+                    status_code=503, detail="密码重置暂时不可用，请稍后重试"
+                ) from None
+            if not reset_ok:
+                raise HTTPException(status_code=404, detail="账号不存在，请刷新后重试")
+            rt.accounts = accounts_store.list_accounts(rt.database)
+        else:
+            if not reset_password(account_name, body.new_password, path=rt.accounts_path):
+                raise HTTPException(status_code=404, detail="账号不存在，请刷新后重试")
+            rt.accounts = load_accounts(rt.accounts_path)
+            app.state.sessions.revoke_user(account_name)
         rt.event_logger.log_access_event("重置密码", f"账号={account_name}")
         return {"ok": True, "username": account_name}
 
@@ -2076,6 +2275,71 @@ class LaunchSupport:
             print(f"⚠️ 备份线程收尾失败（正在写盘的备份可能未完成）：{exc}")
 
 
+def _build_runtime_for_args(args) -> tuple[AppRuntime, Path | None]:
+    """按启动参数组装运行状态；返回 (runtime, isolated 临时目录或 None)。
+
+    - --isolated 显式选择临时 JSON 模式：database_from_env=False，即使系统
+      环境变量残留 MAA_DB_* 也不连接业务库；
+    - 正常启动必须以 MySQL 为准：出现任意 MAA_DB_* 配置时检查必需配置、
+      连接与结构版本，缺项/失败/版本不符给出脱敏错误并退出（退出码 1），
+      不静默退回 JSON、不回写旧账号与用量 JSON。
+    """
+    if getattr(args, "isolated", False):
+        import tempfile
+
+        temp_root = Path(tempfile.mkdtemp(prefix="maa-api-isolated-"))
+        runtime = build_runtime(
+            env_file=temp_root / "missing.env",
+            providers_file=temp_root / "missing.providers.json",
+            accounts_path=temp_root / "accounts.json",
+            data_dir=temp_root / "data",
+            database_from_env=False,
+        )
+        return runtime, temp_root
+    try:
+        if getattr(args, "start_local_mysql", False):
+            from core.mysql_launcher import ensure_local_mysql
+
+            ensure_local_mysql(_port_is_listening)
+        return build_runtime(), None
+    except DatabaseError as exc:
+        print(f"启动失败：{exc}")
+        raise SystemExit(1) from None
+
+
+def _open_running_app(host: str, port: int, *, no_browser: bool) -> bool:
+    """Recognize the running app before the launcher tries to bind its port."""
+    host = browse_host(host)
+    if not _port_is_listening(host, port):
+        return False
+    connection = http.client.HTTPConnection(host, port, timeout=1)
+    try:
+        connection.request("GET", "/")
+        page = connection.getresponse()
+        if page.status != 200 or "<title>数学学习 AI 助手</title>".encode() not in page.read(8192):
+            return False
+        connection.request("GET", "/api/me")
+        status = connection.getresponse()
+        if status.status != 401 or json.loads(status.read(512)) != {"detail": "未登录或会话已过期"}:
+            return False
+    except (OSError, http.client.HTTPException, ValueError):
+        return False
+    finally:
+        connection.close()
+
+    from core.config import load_env_file
+
+    load_env_file()
+    url = build_url(host, port)
+    print(f"数学学习 AI 助手已在运行：{url}")
+    if not no_browser and os.getenv("AUTO_OPEN_BROWSER", "true").strip().lower() != "false":
+        try:
+            webbrowser.open(url)
+        except (OSError, webbrowser.Error):
+            pass  # 地址已显示，可以手动打开
+    return True
+
+
 def main() -> None:
     """新版 API 启动入口：组装依赖 → 配套任务 → 单进程服务 → 退出清理。
 
@@ -2085,6 +2349,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="数学学习 AI 助手（FastAPI 版）")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--start-local-mysql", action="store_true",
+        help="Windows 启动器使用：需要时启动已安装的本机 MySQL",
+    )
+    parser.add_argument(
+        "--reuse-running-app", action="store_true",
+        help="Windows 启动器使用：打开已经运行的数学助手",
+    )
     parser.add_argument(
         "--fake",
         action="store_true",
@@ -2102,19 +2374,13 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if args.isolated:
-        import tempfile
+    can_reuse = args.reuse_running_app and not args.isolated and not args.fake
+    if can_reuse and _open_running_app(args.host, args.port, no_browser=args.no_browser):
+        return
 
-        temp_root = Path(tempfile.mkdtemp(prefix="maa-api-isolated-"))
-        runtime = build_runtime(
-            env_file=temp_root / "missing.env",
-            providers_file=temp_root / "missing.providers.json",
-            accounts_path=temp_root / "accounts.json",
-            data_dir=temp_root / "data",
-        )
+    runtime, temp_root = _build_runtime_for_args(args)
+    if temp_root is not None:
         print(f"[isolated] 临时数据目录：{temp_root}")
-    else:
-        runtime = build_runtime()
 
     if args.fake:
         # 整体替换所有可选中客户端：既有真实客户端不得残留（含已配置密钥的服务商）
@@ -2144,7 +2410,15 @@ def main() -> None:
     print("数学学习 AI 助手（新版 API）启动中…")
     try:
         support.start_backup()
-        support.ensure_port_free()
+        try:
+            support.ensure_port_free()
+        except OSError as exc:
+            if not can_reuse:
+                raise
+            if _open_running_app(args.host, args.port, no_browser=args.no_browser):
+                return
+            print(f"启动失败：{exc}")
+            raise SystemExit(1) from None
         support.write_address_info()
         for label, value in support.address_info().items():
             print(f"{label}：{value}")

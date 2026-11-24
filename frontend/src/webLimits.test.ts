@@ -7,10 +7,10 @@ describe('parseWebLimit（网页覆盖值解析）', () => {
     expect(parseWebLimit('   ', WAIT_SECONDS_BOUNDS)).toEqual({ ok: true, value: null })
   })
 
-  it('范围内整数通过（含边界与 48000 试用值）', () => {
-    expect(parseWebLimit('48000', OUTPUT_TOKENS_BOUNDS)).toEqual({ ok: true, value: 48000 })
+  it('范围内整数通过（含边界与 480000）', () => {
+    expect(parseWebLimit('480000', OUTPUT_TOKENS_BOUNDS)).toEqual({ ok: true, value: 480000 })
     expect(parseWebLimit('100', OUTPUT_TOKENS_BOUNDS)).toEqual({ ok: true, value: 100 })
-    expect(parseWebLimit('200000', OUTPUT_TOKENS_BOUNDS)).toEqual({ ok: true, value: 200000 })
+    expect(parseWebLimit('600000', OUTPUT_TOKENS_BOUNDS)).toEqual({ ok: true, value: 600000 })
     expect(parseWebLimit('600', WAIT_SECONDS_BOUNDS)).toEqual({ ok: true, value: 600 })
     expect(parseWebLimit('15', WAIT_SECONDS_BOUNDS)).toEqual({ ok: true, value: 15 })
     expect(parseWebLimit('7200', WAIT_SECONDS_BOUNDS)).toEqual({ ok: true, value: 7200 })
@@ -18,7 +18,7 @@ describe('parseWebLimit（网页覆盖值解析）', () => {
 
   it('v-model 自动转成的 number 输入同样处理（修复 raw.trim 类型错误）', () => {
     // type=number 输入的 v-model 会把填写值变成 number，留空仍是字符串
-    expect(parseWebLimit(48000, OUTPUT_TOKENS_BOUNDS)).toEqual({ ok: true, value: 48000 })
+    expect(parseWebLimit(480000, OUTPUT_TOKENS_BOUNDS)).toEqual({ ok: true, value: 480000 })
     expect(parseWebLimit(600, WAIT_SECONDS_BOUNDS)).toEqual({ ok: true, value: 600 })
     expect(parseWebLimit(50, OUTPUT_TOKENS_BOUNDS).ok).toBe(false)
     expect(parseWebLimit(12.5, OUTPUT_TOKENS_BOUNDS).ok).toBe(false)
@@ -38,9 +38,9 @@ describe('parseWebLimit（网页覆盖值解析）', () => {
     const low = parseWebLimit('50', OUTPUT_TOKENS_BOUNDS)
     expect(low.ok).toBe(false)
     if (!low.ok) expect(low.message).toContain('100')
-    const high = parseWebLimit('200001', OUTPUT_TOKENS_BOUNDS)
+    const high = parseWebLimit('600001', OUTPUT_TOKENS_BOUNDS)
     expect(high.ok).toBe(false)
-    if (!high.ok) expect(high.message).toContain('200000')
+    if (!high.ok) expect(high.message).toContain('600000')
     const wait = parseWebLimit('8000', WAIT_SECONDS_BOUNDS)
     expect(wait.ok).toBe(false)
     if (!wait.ok) expect(wait.message).toContain('7200')

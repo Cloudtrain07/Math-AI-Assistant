@@ -52,6 +52,33 @@ class AppRuntime:
     daily_limit: int
     global_daily_limit: int
     max_message_len: int
+    # 数据库模式（MAA_DB_* 已配置）时为 core.db.connection.Database，否则 None：
+    # 账号与登录会话走 MySQL，聊天历史与日志仍在本阶段沿用文件存储
+    database: object | None = None
+
+
+# 正常启动默认要求 MySQL：完全未配置 MAA_DB_* 或配置缺项都报脱敏错误，
+# 不允许静默回退 JSON（明文账号文件）。临时 JSON 模式只由 --isolated 或
+# 测试显式选择——conftest 把本常量补丁为 False 即测试范围内的显式降级。
+DEFAULT_DATABASE_FROM_ENV = True
+
+
+def _build_database_from_env():
+    """按 MAA_DB_* 配置构建数据库连接并做启动检查（结构版本、连通性）。
+
+    正常启动必须提供完整数据库配置（库名/用户/密码，见 REQUIRED_VARS）：
+    缺项、连接失败或结构版本不符时以脱敏的 DatabaseError 抛出（不含
+    密码/驱动原文），由启动入口转成清晰的失败提示——不静默退回 JSON，
+    不回写旧账号与用量 JSON。子模块在此处延迟导入：JSON 模式不依赖
+    PyMySQL。
+    """
+    from core.db.config import db_config_from_env
+    from core.db.connection import Database
+    from core.db import migrations
+
+    db = Database(db_config_from_env())
+    migrations.check_schema(db)
+    return db
 
 
 def build_runtime(
@@ -66,6 +93,8 @@ def build_runtime(
     history_store=None,
     daily_usage_store=None,
     event_logger=None,
+    database=None,
+    database_from_env: bool | None = None,
 ) -> AppRuntime:
     """组装运行状态（账号、存储、日志、模型客户端）。
 
@@ -73,16 +102,43 @@ def build_runtime(
       的路径常量（与此前各模块自取默认值的行为一致）；
     - settings 缺省（_UNSET）时调用 get_base_settings() 读取配置；
       显式传 None 表示无配置，走限额等回退值；
-    - history_store/daily_usage_store/event_logger 可注入假实现，缺省按 data_dir 构建。
+    - history_store/daily_usage_store/event_logger 可注入假实现，缺省按 data_dir 构建；
+    - database 显式注入（测试/CLI）或按 MAA_DB_* 环境变量启用（database_from_env
+      为 True 时强制尝试，缺省跟随环境变量）。数据库模式下账号从 MySQL 读取，
+      每日用量切换到 DbUsageStore；连接失败或结构版本不符抛脱敏 DatabaseError，
+      不回退 JSON 存储（禁止回写旧账号与用量 JSON）。
     """
     load_env_file(env_file)
 
+    # 数据库模式判定：显式注入（测试/CLI）优先；database_from_env=True
+    # （缺省，即正常启动）要求 MySQL，缺配置/连接失败/版本不符报脱敏错误；
+    # False 显式选择 JSON——仅 --isolated 与测试（conftest 补丁本模块
+    # DEFAULT_DATABASE_FROM_ENV 后的范围内）使用，正常入口永不回退 JSON
+    if database_from_env is None:
+        database_from_env = DEFAULT_DATABASE_FROM_ENV
+    if database is None and database_from_env:
+        database = _build_database_from_env()
+
     if account_count is None:
         account_count = int(os.getenv("ACCOUNT_COUNT", "5") or "5")
-    if accounts_path is None:
-        accounts_path = accounts_module.ACCOUNTS_FILE
-    accounts_path = Path(accounts_path)
-    accounts = accounts_module.ensure_accounts(account_count, path=accounts_path)
+    if database is not None:
+        # 数据库模式：账号以 MySQL 为准（空库不自动生成，由 db_cli create-account 创建）
+        from core.db import accounts_store
+        from core.db.usage_store import DbUsageStore
+
+        accounts = accounts_store.list_accounts(database)
+        if not accounts:
+            print(
+                "[提示] 数据库中还没有账号：请用 python -m core.db_cli create-account "
+                "创建，或用 import-json 导入旧账号清单。"
+            )
+        if daily_usage_store is None:
+            daily_usage_store = DbUsageStore(database)
+    else:
+        if accounts_path is None:
+            accounts_path = accounts_module.ACCOUNTS_FILE
+        accounts_path = Path(accounts_path)
+        accounts = accounts_module.ensure_accounts(account_count, path=accounts_path)
 
     try:
         if settings is _UNSET:
@@ -113,6 +169,7 @@ def build_runtime(
     if history_store is None:
         history_store = get_history_store(data_dir)
     if daily_usage_store is None:
+        # 数据库模式上方已建 DbUsageStore；此处为 JSON 模式
         daily_usage_store = DailyUsageStore(data_dir / "usage_daily.json")
     if event_logger is None:
         event_logger = FileEventLogger(
@@ -145,4 +202,5 @@ def build_runtime(
             settings.global_daily_token_limit if settings is not None else 3_000_000
         ),
         max_message_len=settings.max_message_len if settings else 2000,
+        database=database,
     )

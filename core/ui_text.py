@@ -26,16 +26,22 @@ RESTORE_FAILED_MSG = (
 DAILY_FAILED_MSG = "⚠️ 每日用量未记录成功。"
 DAILY_STATS_FAILED_MSG = "⚠️ 每日用量已记录，但全局统计暂时无法刷新。"
 QUOTA_CHECK_FAILED_MSG = "⚠️ 每日额度暂时无法检查，请稍后重试。"
+# 提问事件写失败（数据库模式）：调用模型前拒绝本轮，不静默继续
+QUESTION_RECORD_FAILED_MSG = "⚠️ 提问记录暂时无法写入，请稍后重试。"
 
 # 继续生成没有可继续题目时的拒绝提示
 NO_CONTINUE_MSG = "💡 还没有可继续的题目，请先提问。"
 
 
 def format_usage(usage) -> str:
-    """把 API 返回的 token 用量格式化为一行提示（含输入/输出拆分）。"""
+    """把 API 返回的 token 用量格式化为一行提示（含输入/输出拆分）。
+
+    总量缺失时明确说"接口未报告总量"，只展示已知字段；
+    上游明确报告 0 时继续如实显示 0。
+    """
     if usage is None:
         return ""
-    total = int(getattr(usage, "total_tokens", 0) or 0)
+    total = getattr(usage, "total_tokens", None)
     prompt = getattr(usage, "prompt_tokens", None)
     completion = getattr(usage, "completion_tokens", None)
     reasoning = 0
@@ -43,6 +49,18 @@ def format_usage(usage) -> str:
     if details is not None:
         reasoning = int(getattr(details, "reasoning_tokens", 0) or 0)
     reasoning_part = f"，其中思考链约 {reasoning}" if reasoning else ""
+    if total is None:
+        if prompt is not None and completion is not None:
+            return (
+                f"⚡ 本次 输入 {int(prompt):,} + 输出 {int(completion):,}"
+                f"（接口未报告总量）{reasoning_part}"
+            )
+        if prompt is not None:
+            return f"⚡ 本次 输入 {int(prompt):,}（接口未报告总量）"
+        if completion is not None:
+            return f"⚡ 本次 输出 {int(completion):,}（接口未报告总量）"
+        return "⚡ 本次用量接口未报告"
+    total = int(total)
     if prompt is not None and completion is not None:
         return (
             f"⚡ 本次 输入 {int(prompt):,} + 输出 {int(completion):,}"

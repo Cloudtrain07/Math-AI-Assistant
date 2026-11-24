@@ -34,6 +34,10 @@ pytestmark = pytest.mark.skipif(
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 NEW_BAT = "启动数学助手.bat"
+EXPECTED_ARGS = [
+    "--host", "0.0.0.0", "--port", "8000",
+    "--start-local-mysql", "--reuse-running-app",
+]
 
 STUB_ENTRY = """\
 import json, os, sys
@@ -123,7 +127,7 @@ def test_new_entry_calls_api_with_expected_args(sandbox, fake_python_env):
     assert result.returncode == 0, result.stdout + result.stderr
     record = read_record(sandbox, "api")
     assert record["program"] == "api"
-    assert record["argv"] == ["--host", "0.0.0.0", "--port", "8000"]
+    assert record["argv"] == EXPECTED_ARGS
 
 
 def test_new_entry_fails_without_frontend_build(sandbox, fake_python_env):
@@ -153,12 +157,7 @@ def test_new_entry_survives_chinese_and_space_path(
     result = run_bat(root, NEW_BAT, fake_python_env)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert read_record(root, "api")["argv"] == [
-        "--host",
-        "0.0.0.0",
-        "--port",
-        "8000",
-    ]
+    assert read_record(root, "api")["argv"] == EXPECTED_ARGS
 
 
 def test_new_entry_preserves_nonzero_exit_code(sandbox, monkeypatch):
@@ -198,10 +197,5 @@ def test_venv_python_takes_priority_over_path_fallback(sandbox, tmp_path):
     result = run_bat(sandbox, NEW_BAT, env)
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert read_record(sandbox, "api")["argv"] == [
-        "--host",
-        "0.0.0.0",
-        "--port",
-        "8000",
-    ]
+    assert read_record(sandbox, "api")["argv"] == EXPECTED_ARGS
     assert not marker.exists(), "存在 .venv 时不得回退到 PATH 中的 Python"

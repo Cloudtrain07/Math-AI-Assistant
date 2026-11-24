@@ -47,6 +47,7 @@ with tempfile.TemporaryDirectory(prefix="maa-api-isolation-") as _tmp:
         providers_file=tmp / "missing.providers.json",
         accounts_path=accounts_path,
         data_dir=tmp / "data",
+        database_from_env=False,  # 隔离子进程显式选择 JSON 模式
     )
 
     import api  # 若间接依赖 app/gradio 会在此抛 ImportError

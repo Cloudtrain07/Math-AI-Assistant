@@ -8,3 +8,6 @@ pillow>=11.0
 python-multipart>=0.0.20
 # core/llm_client.py 直接使用（此前靠 openai 传递安装）
 httpx>=0.28.0
+# 数据库接入（core.db）：同步 MySQL 驱动 + caching_sha2_password 认证支持
+PyMySQL>=1.1.0
+cryptography>=42.0

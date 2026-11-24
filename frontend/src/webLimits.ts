@@ -11,10 +11,10 @@ export interface WebLimitBounds {
   label: string
 }
 
-/** 与 api.py WEB_* 常量一致；48000 作为试用更长输出的示例值 */
+/** 与 api.py WEB_* 常量一致。 */
 export const OUTPUT_TOKENS_BOUNDS: WebLimitBounds = {
   min: 100,
-  max: 200_000,
+  max: 600_000,
   label: '最大输出 token',
 }
 

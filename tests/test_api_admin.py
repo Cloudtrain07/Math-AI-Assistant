@@ -240,8 +240,11 @@ def test_admin_reset_success_updates_runtime_and_login(env):
     )
 
 
-def test_admin_reset_existing_session_stays_valid(env):
-    """会话策略：重置密码不使现有会话失效（token 与密码无关）。"""
+def test_admin_reset_revokes_existing_session(env):
+    """会话策略：重置密码撤销该账号现有会话（需重新登录），旧密码失效。
+
+    口径更新（MySQL 阶段）：重置密码与撤销该账号旧会话同事务提交。
+    """
     app, runtime = env
     target = runtime.accounts[1]
     with make_client(app, LOCAL_ADDR) as http:
@@ -252,7 +255,19 @@ def test_admin_reset_existing_session_stays_valid(env):
             headers=LOCAL_ORIGIN,
         )
         assert resp.status_code == 200
-        assert http.get("/api/me").status_code == 200
+        # 被重置账号的现行会话已撤销
+        assert http.get("/api/me").status_code == 401
+        # 旧密码不能再登录，新密码可以建立新会话
+        old_login = http.post(
+            "/api/login",
+            json={"username": target["username"], "password": target["password"]},
+        )
+        assert old_login.status_code == 401
+        new_login = http.post(
+            "/api/login",
+            json={"username": target["username"], "password": "another-pw"},
+        )
+        assert new_login.status_code == 200
 
 
 def test_admin_reset_validation_errors(env):

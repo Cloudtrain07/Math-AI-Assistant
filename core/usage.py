@@ -12,10 +12,20 @@ def new_usage_state() -> dict:
 
 
 def get_usage_total(usage) -> int | None:
-    """读取总用量；没有 usage 时返回 None，缺失总量时按 0 处理。"""
+    """读取总用量；没有 usage 或总量字段缺失/为 None 时返回 None。
+
+    口径：上游明确报告 0 才得到 0；总量未知（字段缺失）返回 None，
+    展示层据此明确"总量未知"，不伪装成 0。
+    """
     if usage is None:
         return None
-    return int(getattr(usage, "total_tokens", 0) or 0)
+    value = getattr(usage, "total_tokens", None)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def get_usage_part(usage, attr: str) -> int | None:
@@ -41,13 +51,18 @@ def record_usage(
 ) -> dict:
     """记录一轮回复的用量，返回新状态（不修改入参）。
 
-    turn_total 为 None 时（如请求失败/无用量信息）只累计轮数，不累计 token；
+    turn_total 为 None 时（如总量未报告/请求失败）只累计轮数，不累计总量；
+    但输入与输出细分照常累计——两者都已知时，会话累计总量按已知部分推导，
+    避免"累计 0 tokens（输入 200 + 输出 180）"的自相矛盾展示。
     prompt/completion 缺失时（如按字符估算的兜底路径）只累计总数。
     """
     result = dict(state)
     result["turns"] = result.get("turns", 0) + 1
-    if turn_total is not None:
-        result["total_tokens"] = result.get("total_tokens", 0) + int(turn_total)
+    effective_total = turn_total
+    if effective_total is None and prompt_tokens is not None and completion_tokens is not None:
+        effective_total = int(prompt_tokens) + int(completion_tokens)
+    if effective_total is not None:
+        result["total_tokens"] = result.get("total_tokens", 0) + int(effective_total)
     if prompt_tokens is not None:
         result["prompt_tokens"] = result.get("prompt_tokens", 0) + int(prompt_tokens)
     if completion_tokens is not None:

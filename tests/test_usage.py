@@ -79,6 +79,17 @@ def test_format_cumulative():
     assert "2 轮" in text
 
 
+def test_record_usage_derives_total_from_known_parts():
+    """总量未知而输入/输出已知：会话累计按已知部分推导，不显示 0。"""
+    state = record_usage(new_usage_state(), None, prompt_tokens=200, completion_tokens=180)
+    assert state == {
+        "total_tokens": 380,
+        "prompt_tokens": 200,
+        "completion_tokens": 180,
+        "turns": 1,
+    }
+
+
 def test_format_cumulative_with_split():
     state = record_usage(
         new_usage_state(), 500, prompt_tokens=400, completion_tokens=100
@@ -138,23 +149,30 @@ def test_get_usage_total_reads_integer_or_numeric_string():
     assert get_usage_total(usage) == 456
 
 
-def test_get_usage_total_missing_or_none_returns_zero():
+def test_get_usage_total_missing_returns_none():
+    """总量字段缺失/为 None 时返回 None（未知），明确报告 0 才得到 0。"""
     class Usage:
         pass
 
     usage = Usage()
-    assert get_usage_total(usage) == 0
+    assert get_usage_total(usage) is None
 
     usage.total_tokens = None
-    assert get_usage_total(usage) == 0
+    assert get_usage_total(usage) is None
 
 
-def test_get_usage_total_invalid_value_keeps_raising():
+def test_get_usage_total_explicit_zero_stays_zero():
+    class Usage:
+        total_tokens = 0
+
+    assert get_usage_total(Usage()) == 0
+
+
+def test_get_usage_total_invalid_value_returns_none():
     class Usage:
         total_tokens = "不是数字"
 
-    with pytest.raises(ValueError):
-        get_usage_total(Usage())
+    assert get_usage_total(Usage()) is None
 
 
 def test_get_usage_part_reads_requested_field():

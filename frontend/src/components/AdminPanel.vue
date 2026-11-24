@@ -138,6 +138,7 @@ async function submitReset() {
       </section>
 
       <form class="reset" @submit.prevent="submitReset">
+        <p class="reset-hint">重置后该账号的现有登录会话会立即失效（所有设备需用新密码重新登录）；数据库模式下密码以哈希保存，管理员无法查看或找回原密码。</p>
         <label>
           重置密码账号
           <select v-model="resetAccount" :disabled="resetting || statsUnavailable">
@@ -307,6 +308,12 @@ async function submitReset() {
 .display {
   color: var(--ink-3);
 }
+.reset-hint {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--text-secondary, #7a7a7a);
+}
+
 .reset {
   display: flex;
   align-items: flex-end;

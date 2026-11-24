@@ -27,6 +27,14 @@ import anyio
 import httpx
 from openai import AsyncOpenAI, OpenAI
 
+from core.call_accounting import (
+    CALL_TYPE_ANSWER,
+    CALL_TYPE_RETRY,
+    CALL_TYPE_SUMMARY,
+    STATUS_CANCELLED,
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+)
 from core.config import Settings
 from core.providers import get_model_thinking_capability, get_provider_api_key
 
@@ -126,10 +134,20 @@ class LLMClient:
     # 假客户端等其余实现不带该声明，核心调用时不注入此参数。
     supports_turn_abort = True
 
+    # 能力声明：支持调用明细记账（接受 call_recorder 参数）。假客户端等
+    # 其余实现不带该声明——它们不发起任何上游请求，也不产生明细。
+    supports_call_accounting = True
+
     @property
     def supports_vision(self) -> bool:
         """该服务商主模型是否原生支持图片输入。"""
         return bool(self._provider.get("supports_vision", False))
+
+    @property
+    def provider_id(self) -> str | None:
+        """实际服务商标识（调用明细的 provider 字段）。"""
+        value = self._provider.get("id")
+        return str(value) if value else None
 
     def _resolve_effort(self, reasoning_effort: str | None) -> str:
         return reasoning_effort or (
@@ -185,6 +203,7 @@ class LLMClient:
         max_tokens: int | None = None,
         max_wait_seconds: int | float | None = None,
         abort: TurnAbort | None = None,
+        call_recorder=None,
     ) -> Iterator[tuple[str | None, str | None, object | None, str | None]]:
         """流式生成；(内容, 思考链, usage, finish_reason) 四元组。
 
@@ -258,14 +277,46 @@ class LLMClient:
         # 请求级 SDK 客户端与连接池：停止/超时时统一关闭，取消在建流、
         # SDK 重试与读取阶段的在途请求（共享客户端不能关，会影响其他轮次；
         # 测试注入假 SDK 时该连接池未被使用，关闭无副作用）
-        stream_http = httpx.Client(
-            timeout=httpx.Timeout(
-                connect=30.0,
-                read=effective_max_wait,
-                write=60.0,
-                pool=30.0,
+        # 调用明细记账：首个请求在 _produce 的发起边界登记 answer 明细；
+        # SDK 真正发出的重试请求经 httpx 请求钩子在发出时刻登记 retry 明细
+        # （每次实际发出的 HTTP 请求各一条；连接失败不触发钩子，由 answer
+        # 明细的状态覆盖）。
+        call_records: list = []
+
+        def _on_request_sent(_request) -> None:
+            if call_recorder is None:
+                return
+            sent[0] += 1
+            if sent[0] == 1:
+                return  # 首个请求的明细已在 _produce 登记
+            call_records.append(
+                call_recorder.note_request(
+                    CALL_TYPE_RETRY,
+                    provider=self.provider_id,
+                    model=model_name,
+                )
             )
-        )
+
+        sent = [0]
+        if call_recorder is None:
+            stream_http = httpx.Client(
+                timeout=httpx.Timeout(
+                    connect=30.0,
+                    read=effective_max_wait,
+                    write=60.0,
+                    pool=30.0,
+                )
+            )
+        else:
+            stream_http = httpx.Client(
+                timeout=httpx.Timeout(
+                    connect=30.0,
+                    read=effective_max_wait,
+                    write=60.0,
+                    pool=30.0,
+                ),
+                event_hooks={"request": [_on_request_sent]},
+            )
         stream_sdk = OpenAI(
             api_key=self._api_key,
             base_url=self._base_url,
@@ -275,6 +326,14 @@ class LLMClient:
 
         def _produce() -> None:
             try:
+                if call_recorder is not None:
+                    call_records.append(
+                        call_recorder.note_request(
+                            CALL_TYPE_ANSWER,
+                            provider=self.provider_id,
+                            model=model_name,
+                        )
+                    )
                 stream = stream_sdk.chat.completions.create(**create_kwargs)
                 holder["stream"] = stream  # 先登记再投递：主侧随时可能关闭
                 events.put(("stream", stream))
@@ -304,6 +363,8 @@ class LLMClient:
         last_heartbeat = start
         finish_reason: str | None = None
         aborted = False
+        last_usage = None
+        outcome = STATUS_FAILED
         try:
             while True:
                 try:
@@ -330,6 +391,7 @@ class LLMClient:
                 if kind == "stream":
                     continue  # 流已由工作线程登记，主侧经 holder 关闭
                 if kind == "end":
+                    outcome = STATUS_COMPLETED
                     return
                 if kind == "error":
                     raise payload
@@ -343,6 +405,8 @@ class LLMClient:
                 # usage 读取必须在 choices 判断之外：DeepSeek 末尾的用量分片
                 # choices 为空但携带 usage，放进判断内会把用量静默丢弃
                 chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None:
+                    last_usage = chunk_usage
                 if chunk.choices:
                     if chunk.choices[0].finish_reason:
                         finish_reason = chunk.choices[0].finish_reason
@@ -359,7 +423,21 @@ class LLMClient:
                 if now - last_heartbeat >= 1.0:
                     last_heartbeat = now
                     yield None, None, None, None
+        except TurnAborted:
+            outcome = STATUS_CANCELLED
+            raise
         finally:
+            # 调用明细收尾：SDK 只在先前请求失败后重试，因此除最后一次外，
+            # 其余已发出的请求一律标记 failed；最后一次按本轮结局标记，
+            # 并登记已取得的接口用量（不论结局，用量已由上游报告）
+            if call_records:
+                for record in call_records[:-1]:
+                    if record.status == "in_flight":
+                        record.status = STATUS_FAILED
+                final_record = call_records[-1]
+                final_record.status = outcome
+                if last_usage is not None:
+                    final_record.set_usage(last_usage)
             # 停止/断连/总超时统一在此取消上游：置停止位 → 关流（工作线程中
             # 被阻塞的读随即抛错）→ 关请求级连接池（取消在建流与重试阶段的
             # 在途请求，未发出的重试因连接池已关闭立即失败）→ 限时 join。
@@ -387,12 +465,14 @@ class LLMClient:
         max_tokens: int | None = None,
         max_wait_seconds: int | float | None = None,
         abort: TurnAbort | None = None,
+        call_recorder=None,
     ) -> Iterator[tuple[str | None, str | None, object | None, str | None]]:
         """流式回答并携带用量与结束原因。
 
         max_tokens / max_wait_seconds 为网页覆盖值（None 表示沿用配置）：
         等待值同时作用于本次请求的网络读取超时与流式全程计时。
         abort 为消费端中止句柄（None 表示本调用没有中止通道）。
+        call_recorder 为本轮调用明细收集器（None 表示不记账）。
         """
         yield from self._chat_stream_with_usage(
             messages,
@@ -402,6 +482,7 @@ class LLMClient:
             max_tokens=max_tokens,
             max_wait_seconds=max_wait_seconds,
             abort=abort,
+            call_recorder=call_recorder,
         )
 
     def complete(
@@ -411,6 +492,7 @@ class LLMClient:
         reasoning_effort: str | None = None,
         max_tokens: int = 500,
         abort: TurnAbort | None = None,
+        call_recorder=None,
     ) -> str:
         """非流式补全：返回首个回答文本（用于摘要、标签建议等轻量任务）。
 
@@ -426,7 +508,45 @@ class LLMClient:
         打断在途摘要请求并抛 TurnAborted，不再等待剩余预算。超时
         （TimeoutError）、中止（TurnAborted）与失败均由 compressor 捕获
         并回退本地保守摘要，不使轮次失败。
+
+        call_recorder 为本轮调用明细收集器：摘要请求在发起边界登记一条
+        summary 明细，成功（含接口报告的用量）、失败与中止分别收尾——
+        已发出的请求即便失败或中止也保留明细。
         """
+        record = None
+        if call_recorder is not None:
+            record = call_recorder.note_request(
+                CALL_TYPE_SUMMARY, provider=self.provider_id, model=self._model
+            )
+        outcome = STATUS_FAILED
+        try:
+            text = self._complete_with_budget(
+                messages,
+                thinking=thinking,
+                reasoning_effort=reasoning_effort,
+                max_tokens=max_tokens,
+                abort=abort,
+                record=record,
+            )
+            outcome = STATUS_COMPLETED
+            return text
+        except TurnAborted:
+            outcome = STATUS_CANCELLED
+            raise
+        finally:
+            if record is not None:
+                record.status = outcome
+
+    def _complete_with_budget(
+        self,
+        messages: list[dict],
+        *,
+        thinking: bool | None,
+        reasoning_effort: str | None,
+        max_tokens: int,
+        abort: TurnAbort | None,
+        record=None,
+    ) -> str:
         capability = get_model_thinking_capability(self._provider, self._model)
         extra_body = self._build_extra_params(
             thinking, reasoning_effort, capability
@@ -447,7 +567,7 @@ class LLMClient:
         }
         create_kwargs[capability["output_limit_param"]] = max_tokens
 
-        async def _run() -> str:
+        async def _run():
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(
                     connect=budget,
@@ -504,11 +624,15 @@ class LLMClient:
                         raise TimeoutError(
                             f"摘要超过 {budget:g} 秒总时限，已取消在途请求"
                         )
-                    return (outcome["response"].choices[0].message.content or "").strip()
+                    return outcome["response"]
                 finally:
                     # 客户端收尾不受到期/中止取消影响，确保连接真正关闭
                     with anyio.CancelScope(shield=True):
                         await sdk.close()
 
-        return anyio.run(_run)
+        response = anyio.run(_run)
+        if record is not None:
+            # 摘要响应自带 usage（接口报告）：登记到明细；缺失保留 NULL
+            record.set_usage(getattr(response, "usage", None))
+        return (response.choices[0].message.content or "").strip()
 
