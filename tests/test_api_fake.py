@@ -66,7 +66,7 @@ def test_fake_replaces_explicit_and_default_clients(api_runtime):
 def _resolve(api_runtime, username, body):
     from api import _resolve_turn_settings
 
-    return _resolve_turn_settings(api_runtime, username, body)
+    return _resolve_turn_settings(api_runtime, body)
 
 
 def test_fake_capability_matches_provider_declaration(api_runtime):

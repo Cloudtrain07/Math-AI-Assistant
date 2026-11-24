@@ -19,6 +19,8 @@ import {
   uploadImage,
   type SettingsInfo,
   type TurnSettings,
+  type StartPayload,
+  type TeachingPreset,
   type UserInfo,
 } from './api'
 import { blockSendWhileHistoryBusy, HISTORY_LOAD_ERROR_TEXT } from './historyGate'
@@ -92,6 +94,7 @@ const historyBusy = computed(() =>
   blockSendWhileHistoryBusy(historyLoading.value, historyError.value),
 )
 const mode = ref('互动模式')
+const preset = ref<TeachingPreset | null>(null)
 const clearArmed = ref(false)
 let clearTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -105,7 +108,7 @@ function setStatus(text: string, kind: StatusKind = 'info') {
 const pendingImage = ref<PendingImage | null>(null)
 const removingImage = ref(false)
 const canRequestGuidance = computed(() =>
-  mode.value === '互动模式' &&
+  (preset.value?.mode ?? mode.value) === '互动模式' &&
   (pendingImage.value !== null || messages.value.some((message) => message.role === 'user')),
 )
 let imageRestoreSerial = 0
@@ -277,7 +280,6 @@ const model = ref('')
 const thinking = ref(false)
 /** 当前模型的思考强度；null 表示该模型不提供强度选择（不随请求发送） */
 const effort = ref<string | null>('high')
-const answerStyle = ref('完整步骤+答案')
 /** 网页覆盖的输出上限：v-model 对 type=number 输入会把填写值转成 number、
  * 留空仍是空字符串，因此声明为 string | number；发送前统一解析校验 */
 const maxOutputTokensInput = ref<string | number>('')
@@ -292,7 +294,6 @@ const supportsThinking = computed(() => currentProvider.value?.supports_thinking
 const modelCapability = computed(() => modelThinking(currentProvider.value, model.value))
 const effortLevels = computed(() => modelCapability.value.effort_levels)
 // 解答风格只在解答模式下显示（与旧界面一致）
-const showAnswerStyle = computed(() => mode.value === '解答模式')
 const modes = computed(() => settings.value?.modes ?? ['互动模式', '解答模式'])
 
 // 切换服务商：模型列表与选中值同步为新服务商配置，避免残留无效模型
@@ -451,7 +452,6 @@ async function loadSettings() {
   model.value = providerView(s.providers, selected).model
   thinking.value = s.default_thinking
   effort.value = s.default_reasoning_effort
-  answerStyle.value = s.default_answer_style
 }
 
 async function restoreHistory(resumeCurrent = true) {
@@ -463,6 +463,7 @@ async function restoreHistory(resumeCurrent = true) {
     const data = await fetchHistory()
     // 恢复期间发生清空/登出（restoreEpoch 递增）时，过期结果不得覆盖最新状态
     if (epoch !== restoreEpoch) return
+    preset.value = data.preset ?? null
     if (resumeCurrent) composerOpen.value = false
     messages.value = (resumeCurrent && data.generation ? data.history.slice(0, data.generation.history_length) : data.history).map((m) => ({
       role: m.role,
@@ -524,6 +525,7 @@ async function doLogout() {
   await apiLogout()
   restoreEpoch++
   me.value = null
+  preset.value = null
   releaseMessageImages()
   messages.value = []
   setStatus('')
@@ -717,12 +719,10 @@ function resolveWebLimits(): ResolvedWebLimits | { error: string } {
 function currentTurnSettings(limits: ResolvedWebLimits): TurnSettings {
   const levels = effortLevels.value
   return {
-    mode: mode.value,
-    level: level.value,
+    ...(!preset.value ? { mode: mode.value, level: level.value } : {}),
     thinking: thinking.value,
     provider_id: providerId.value,
     model: model.value,
-    answer_style: answerStyle.value,
     // 仅当前模型提供档位且选中值合法时发送强度；否则发 null（后端按缺省处理）
     reasoning_effort:
       effort.value !== null && levels.includes(effort.value) ? effort.value : null,
@@ -828,7 +828,8 @@ async function runTurn(
       signal: controller.signal,
       generationId,
       imageId,
-      onStart: (payload: { message: string; preview_id?: string; preview_unavailable?: boolean }) => {
+      onStart: (payload: StartPayload) => {
+        if (payload.preset) preset.value = payload.preset
         if (!assistantShown) {
           accepted.value = true
           if (kind === 'chat') {
@@ -967,6 +968,10 @@ function onComposerKey(event: KeyboardEvent) {
 }
 
 function continueTurn() {
+  if (mobile.value && !preset.value && !composerVisible.value) {
+    toggleComposer(true)
+    return
+  }
   runTurn('continue')
 }
 
@@ -990,6 +995,9 @@ async function onClearClick() {
   if (result.ok) {
     releaseMessageImages()
     messages.value = []
+    preset.value = null
+    level.value = settings.value?.default_level ?? me.value?.level ?? '高中'
+    mode.value = settings.value?.default_mode ?? '互动模式'
     setStatus(result.message, 'success')
     usageText.value = ''
     restoreNotice.value = ''
@@ -1054,10 +1062,6 @@ async function onClearClick() {
             </svg>
             <span class="chip-name">{{ me.display_name }}</span>
           </span>
-          <span class="divider" aria-hidden="true"></span>
-          <select v-model="mode" :disabled="sending" class="mode-select" aria-label="模式">
-            <option v-for="m in modes" :key="m" :value="m">{{ m }}</option>
-          </select>
           <div class="user-actions">
             <button class="btn ghost" :class="{ armed: clearArmed }" :disabled="sending || historyLoading" @click="onClearClick">
               <svg viewBox="0 0 20 20" aria-hidden="true">
@@ -1093,7 +1097,7 @@ async function onClearClick() {
             />
           </svg>
           设置
-          <span class="summary-hint">服务商 · 模型 · 学段 · 思考</span>
+          <span class="summary-hint">服务商 · 模型 · 思考</span>
         </summary>
         <div class="panel-grid">
           <label>
@@ -1112,14 +1116,6 @@ async function onClearClick() {
               </option>
             </select>
           </label>
-          <label>
-            学段
-            <select v-model="level" :disabled="sending">
-              <option v-for="l in settings?.levels ?? ['小学', '初中', '高中', '大学']" :key="l" :value="l">
-                {{ l }}
-              </option>
-            </select>
-          </label>
           <template v-if="supportsThinking">
             <label class="checkbox">
               <input v-model="thinking" type="checkbox" :disabled="sending" />
@@ -1132,14 +1128,6 @@ async function onClearClick() {
               </select>
             </label>
           </template>
-          <label v-if="showAnswerStyle">
-            解答风格
-            <select v-model="answerStyle" :disabled="sending">
-              <option v-for="s in settings?.answer_styles ?? []" :key="s" :value="s">
-                {{ s }}
-              </option>
-            </select>
-          </label>
           <label>
             最大输出 token
             <input
@@ -1249,7 +1237,7 @@ async function onClearClick() {
                 type="button"
                 :disabled="historyBusy || removingImage"
                 @click="continueTurn"
-              >继续生成</button>
+              >{{ preset ? '继续生成' : '设置后继续' }}</button>
             </div>
           </div>
         </template>
@@ -1311,6 +1299,21 @@ async function onClearClick() {
         >收起</button>
       </div>
       <p v-if="mobile && composerError" class="turn-error composer-error" role="alert">{{ composerError }}</p>
+      <div v-if="!preset && !historyBusy && !restoreNotice" class="teaching-setup">
+        <p v-if="hasConversation">为当前对话选择学段和模式</p>
+        <label>
+          学段
+          <select v-model="level" :disabled="sending">
+            <option v-for="item in settings?.levels ?? ['小学', '初中', '高中', '大学']" :key="item" :value="item">{{ item }}</option>
+          </select>
+        </label>
+        <label>
+          模式
+          <select v-model="mode" :disabled="sending">
+            <option v-for="item in modes" :key="item" :value="item">{{ item }}</option>
+          </select>
+        </label>
+      </div>
       <!-- 待发送或继续沿用的题图 -->
       <div v-if="pendingImage" class="pending-image">
         <img class="thumb" :src="pendingImage.editedUrl" alt="当前题图" />
@@ -1373,7 +1376,7 @@ async function onClearClick() {
           @input="autosizeComposer"
         ></textarea>
         <button
-          v-if="!mobile && !sending"
+          v-if="!sending && (!mobile || (!preset && hasConversation))"
           class="btn ghost continue"
           :disabled="sending || removingImage || historyBusy"
           @click="continueTurn"
@@ -1645,16 +1648,6 @@ select {
   gap: 8px;
   flex-wrap: wrap;
   min-width: 0;
-}
-.divider {
-  width: 1px;
-  height: 18px;
-  background: var(--line);
-}
-.mode-select {
-  border-radius: 999px;
-  padding: 5px 10px;
-  color: var(--ink);
 }
 
 /* ===== 恢复提示：弱化警示条 ===== */
@@ -2075,6 +2068,22 @@ select {
 }
 
 /* ===== 输入区：实心表面 + 细边框，专注但不厚重 ===== */
+.teaching-setup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin-bottom: 8px;
+}
+.teaching-setup p {
+  width: 100%;
+  margin: 0;
+}
+.teaching-setup label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .composer-dock { position: sticky; bottom: 0; z-index: 20; background: var(--surface); }
 .guidance-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; }
 .guidance-actions .chip { min-height: 32px; }
@@ -2271,9 +2280,6 @@ select {
   }
   /* 拇指可点区域：页头次级按钮与模式选择都抬高到 40px */
   .user-actions .btn,
-  .mode-select {
-    min-height: 40px;
-  }
   .msg.user .bubble,
   .msg.assistant .bubble.answer {
     max-width: 94%;

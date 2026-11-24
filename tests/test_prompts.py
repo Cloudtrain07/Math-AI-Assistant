@@ -11,6 +11,7 @@ from core.prompts import (
     MODE_ANSWER,
     MODE_INTERACTIVE,
     build_system_prompt,
+    build_stage_prompt,
 )
 
 
@@ -45,7 +46,7 @@ def test_answer_mode_defers_to_level_rules():
 
 def test_interactive_stage_c_defers_to_level_rules():
     """互动模式阶段 C（含「直接讲」触发）先服从学段确认规则。"""
-    prompt = build_system_prompt("初中", MODE_INTERACTIVE, stage="full_solution")
+    prompt = (build_system_prompt("初中", MODE_INTERACTIVE) + build_stage_prompt("初中", MODE_INTERACTIVE, "full_solution"))
     assert "先按【学段与方法总规则】检查" in prompt
     assert "本轮改为只说明超纲知识并询问" in prompt
     assert "用户同意后" in prompt
@@ -53,7 +54,7 @@ def test_interactive_stage_c_defers_to_level_rules():
 
 def test_stage_hint_defers_to_level_rules():
     """每条阶段提示都附带服从学段总规则的后缀。"""
-    prompt = build_system_prompt("小学", MODE_INTERACTIVE, stage="targeted_hint")
+    prompt = (build_system_prompt("小学", MODE_INTERACTIVE) + build_stage_prompt("小学", MODE_INTERACTIVE, "targeted_hint"))
     assert "阶段提示服从【学段与方法总规则】" in prompt
     assert "本轮只说明超纲知识并询问后结束" in prompt
 
@@ -67,18 +68,17 @@ def test_primary_and_junior_rules_have_no_rhythm_conflict():
 
 
 def test_stage_only_injected_for_interactive():
-    p_inter = build_system_prompt("高中", MODE_INTERACTIVE, stage="targeted_hint")
+    p_inter = (build_system_prompt("高中", MODE_INTERACTIVE) + build_stage_prompt("高中", MODE_INTERACTIVE, "targeted_hint"))
     assert "当前阶段：针对卡点提示" in p_inter
-    p_answer = build_system_prompt("高中", MODE_ANSWER, stage="targeted_hint")
+    p_answer = (build_system_prompt("高中", MODE_ANSWER) + build_stage_prompt("高中", MODE_ANSWER, "targeted_hint"))
     assert "当前阶段：" not in p_answer
 
 
-def test_answer_style_only_in_answer_mode():
-    style = "完整步骤+答案"
-    p_answer = build_system_prompt("高中", MODE_ANSWER, answer_style=style)
-    assert style in p_answer
-    p_inter = build_system_prompt("高中", MODE_INTERACTIVE, answer_style=style)
-    assert style not in p_inter
+def test_exam_answer_can_stand_on_its_own():
+    prompt = build_system_prompt("初中", MODE_ANSWER)
+    for rule in ("【思路】", "【标准解答】", "【检验】", "正文必须独立成立", "排除增根"):
+        assert rule in prompt
+    assert "解答风格" not in prompt
 
 
 def test_level_hint_injected():
@@ -118,9 +118,7 @@ def test_restricted_levels_include_scope_and_method_rules():
 
 def test_restricted_levels_ask_rule_precedes_stage_hints():
     """总规则在模式规则与阶段提示之前注入，且声明对「完整解答」阶段同样适用。"""
-    prompt = build_system_prompt(
-        "初中", MODE_INTERACTIVE, stage="full_solution"
-    )
+    prompt = (build_system_prompt("初中", MODE_INTERACTIVE) + build_stage_prompt("初中", MODE_INTERACTIVE, "full_solution"))
     scope_pos = prompt.index("学段与方法总规则")
     stage_pos = prompt.index("当前阶段：完整解答")
     assert scope_pos < stage_pos
@@ -167,7 +165,7 @@ def test_university_level_not_restricted():
     assert "写齐判定条件" not in p_answer
     assert "严谨的数学语言" in p_answer
 
-    p_inter = build_system_prompt("大学", MODE_INTERACTIVE, stage="full_solution")
+    p_inter = (build_system_prompt("大学", MODE_INTERACTIVE) + build_stage_prompt("大学", MODE_INTERACTIVE, "full_solution"))
     assert "只说明超纲知识" not in p_inter
     assert "学段与方法总规则" not in p_inter
     assert "严谨的数学语言" in p_inter

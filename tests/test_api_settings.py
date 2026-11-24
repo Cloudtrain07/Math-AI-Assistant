@@ -17,6 +17,7 @@ from api import ChatRegistry, create_api_app
 from conftest import API_TEST_ACCOUNTS, MemoryHistoryStore, MemoryDailyUsageStore
 from core.config import Settings
 from core.runtime import build_runtime
+from core.storage import HistoryStore
 
 
 class RecordingClient:
@@ -206,10 +207,8 @@ def test_settings_lists_display_fields_only(two_provider_env):
     ]
     assert body["levels"] == ["小学", "初中", "高中", "大学"]
     assert body["modes"] == ["互动模式", "解答模式"]
-    assert body["answer_styles"] == ["完整步骤+答案", "简略过程+答案", "只给答案和结论"]
     assert body["default_level"] == "高中"  # 账号配置的学段
     assert body["default_mode"] == "互动模式"
-    assert body["default_answer_style"] == "完整步骤+答案"
     assert body["default_thinking"] is False
     assert body["default_reasoning_effort"] == "high"
 
@@ -297,11 +296,12 @@ def test_provider_switch_routes_client_model_and_settings(two_provider_env):
     system = call["messages"][0]["content"]
     assert "用户学段：大学" in system
     assert "教学模式：解答模式" in system
-    assert "解答风格：只给答案和结论" in system
+    assert "【标准解答】" in system
+    assert "解答风格" not in system
 
 
 def test_default_settings_use_default_provider(two_provider_env):
-    """缺省请求兼容旧行为：默认服务商、默认模型；风格默认值经解答模式注入。"""
+    """缺省请求兼容旧行为：默认服务商、默认模型；解答模式使用考试标准。"""
     tc, _, clients = two_provider_env
     resp = tc.post("/api/chat", json={"message": "你好", "mode": "解答模式"})
     assert resp.status_code == 200
@@ -311,7 +311,7 @@ def test_default_settings_use_default_provider(two_provider_env):
     assert call["model"] == "alpha-a"
     assert call["thinking"] is False  # 来自注入 settings 的默认值
     assert call["reasoning_effort"] == "high"
-    assert "解答风格：完整步骤+答案" in call["messages"][0]["content"]
+    assert "【标准解答】" in call["messages"][0]["content"]
 
 
 @pytest.mark.parametrize(
@@ -322,7 +322,6 @@ def test_default_settings_use_default_provider(two_provider_env):
         {"provider_id": "alpha", "model": "beta-a"},  # 跨服务商的模型
         {"reasoning_effort": "turbo"},
         {"provider_id": "beta", "reasoning_effort": "turbo"},  # 非目标：非法值仍拒绝
-        {"answer_style": "随便写"},
         {"mode": "闲聊模式"},
     ],
 )
@@ -707,7 +706,6 @@ def test_explicit_provider_without_client_rejected_no_fallback(two_provider_env)
         {"provider_id": ""},
         {"model": ""},
         {"reasoning_effort": ""},
-        {"answer_style": ""},
         {"level": ""},
     ],
 )
@@ -1021,3 +1019,87 @@ def test_blank_string_web_limit_rejected_not_default(two_provider_env):
     resp = tc.post("/api/chat", json={"message": "你好", "max_output_tokens": ""})
     assert resp.status_code in (400, 422)
     assert all(len(c.calls) == 0 for c in clients.values())
+
+def test_conversation_presets_persist_and_reset(two_provider_env, tmp_path):
+    _, runtime, clients = two_provider_env
+    directory = tmp_path / "preset-history"
+    runtime.history_store = HistoryStore(directory)
+    alice, bob = API_TEST_ACCOUNTS
+    app = create_api_app(runtime)
+    tc = TestClient(app)
+    login(tc, alice)
+    first = {"level": "高中", "mode": "互动模式"}
+    rejected = parse_sse(tc.post("/api/chat", json={"level": "大学", "mode": "解答模式"}).text)
+    assert rejected[0][1]["status"] == "empty"
+    assert tc.get("/api/history").json()["preset"] is None
+
+    for message, selection, stage in (
+        ("求方程 x+1=2 的解", first, "初始提示"),
+        ("看完整解答，算了，只提示一步", {}, "单步提示"),
+        ("看完整解答", {}, "完整解答"),
+    ):
+        events = parse_sse(tc.post("/api/chat", json={"message": message, **selection}).text)
+        assert events[0][1]["preset"] == first
+        assert events[-1][0] == "done"
+        messages = clients["alpha"].calls[-1]["messages"]
+        assert [m["role"] for m in messages].count("system") == 1
+        _, saved = runtime.history_store.load_conversation(alice["username"])
+        assert saved.public_settings() == first
+        system = messages[0]["content"]
+        assert system.startswith(saved.system_prompt)
+        assert system.count(saved.system_prompt) == 1
+        assert f"当前阶段：{stage}" in system
+        assert "当前阶段：" not in saved.system_prompt
+
+    # Fresh app/registry and store, with no retained in-memory conversation state.
+    runtime.history_store = HistoryStore(directory)
+    restarted = create_api_app(runtime)
+    tc = TestClient(restarted)
+    login(tc, alice)
+    assert tc.get("/api/history").json()["preset"] == first
+    assert len(tc.get("/api/history").json()["history"]) == 6
+    assert parse_sse(tc.post("/api/continue", json={}).text)[-1][0] == "done"
+    assert clients["alpha"].calls[-1]["messages"][0]["content"].startswith(saved.system_prompt)
+
+    tc_bob = TestClient(restarted)
+    login(tc_bob, bob)
+    assert tc_bob.get("/api/history").json()["preset"] is None
+    assert tc_bob.get("/api/history").json()["history"] == []
+    assert tc.post("/api/clear").json()["ok"]
+    assert tc.get("/api/history").json()["preset"] is None
+
+    exam = {"level": "初中", "mode": "解答模式"}
+    for message, selection, answer_only in (
+        ("解分式方程 2/(x-1)=x/(x-1)。这题只给答案", exam, True),
+        (None, {}, True),
+        ("换一道题：等腰三角形 ABC 中，AD 平分顶角，D 在 BC 上。证明 BD=DC。", {}, False),
+    ):
+        path = "/api/chat" if message is not None else "/api/continue"
+        body = {"message": message} if message is not None else {}
+        events = parse_sse(tc.post(path, json={**body, **selection, "answer_style": "旧版任意值"}).text)
+        assert events[0][1]["preset"] == exam
+        assert events[-1][0] == "done"
+        system = clients["alpha"].calls[-1]["messages"][0]["content"]
+        assert "【标准解答】" in system and "用户学段：初中" in system
+        assert "解答风格" not in system
+        assert ("【本题要求】" in system) is answer_only
+    assert "【本题要求】" not in runtime.history_store.load_conversation(alice["username"])[1].system_prompt
+    assert tc_bob.get("/api/history").json()["preset"] is None
+
+
+def test_legacy_history_can_choose_preset_when_continuing(two_provider_env, tmp_path):
+    _, runtime, clients = two_provider_env
+    runtime.history_store = HistoryStore(tmp_path / "legacy")
+    alice = API_TEST_ACCOUNTS[0]
+    old = [{"role": "user", "content": "证明三角形的内角和"}]
+    _save_history(runtime, alice["username"], old)
+    tc = TestClient(create_api_app(runtime))
+    login(tc, alice)
+    result = tc.get("/api/history").json()
+    assert result["history"] == old and result["preset"] is None
+
+    choice = {"level": "初中", "mode": "解答模式"}
+    events = parse_sse(tc.post("/api/continue", json=choice).text)
+    assert events[0][1]["preset"] == choice
+    assert tc.get("/api/history").json()["history"][0] == old[0]
+    assert "【标准解答】" in clients["alpha"].calls[-1]["messages"][0]["content"]

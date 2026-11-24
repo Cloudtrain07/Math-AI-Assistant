@@ -32,7 +32,7 @@ core.login（校验+日志+登录计数唯一入口）与 core.ui_text（共用�
 
 聊天状态归属：
 - 历史、阶段、会话累计用量按账号保存在服务端 ChatRegistry，浏览器不可伪造；
-- 历史初值来自 history_store.load（磁盘为真相），每轮以核心 final 结果更新；
+- 历史初值来自 history_store.load_conversation（磁盘为真相），每轮以核心 final 结果更新；
 - 同一账号同时只允许一轮生成（busy 拒绝），避免并发轮次互踩保存标记；
 - 清空一致性：begin_turn 在 registry 锁内**原子地**捕获 epoch 并预取本轮
   保存标记（turn_token 经核心的可选参数复用，核心缺省行为不变）；
@@ -149,7 +149,7 @@ from core.llm_client import TurnAbort, TurnAborted
 from core.prompts import MODE_ANSWER, MODE_INTERACTIVE
 from core.providers import get_model_thinking_capability, get_provider_supports_thinking
 from core.runtime import AppRuntime, build_runtime
-from core.storage import HistoryReadError, safe_account_name
+from core.storage import ConversationPreset, HistoryReadError, safe_account_name
 from core.ui_text import (
     DAILY_FAILED_MSG,
     DAILY_STATS_FAILED_MSG,
@@ -174,8 +174,6 @@ SESSION_TTL_SECONDS = 7 * 24 * 3600
 
 LEVELS = ("小学", "初中", "高中", "大学")
 MODES = (MODE_INTERACTIVE, MODE_ANSWER)
-DEFAULT_ANSWER_STYLE = "完整步骤+答案"
-ANSWER_STYLES = ("完整步骤+答案", "简略过程+答案", "只给答案和结论")
 
 # 上传图片的像素上限：只用于防解压炸弹，不做清晰度压缩。
 # 依据：主流手机照片 12–48MP，50MP 覆盖绝大多数真实照片；
@@ -420,6 +418,7 @@ class ChatState:
     history: list[dict]
     usage_state: dict
     stage_state: dict
+    preset: ConversationPreset | None = None
     load_error: str | None = None
     epoch: int = 0
     image_state: dict = field(
@@ -441,8 +440,9 @@ class ChatRegistry:
 
     def _build_state(self, runtime: AppRuntime, username: str) -> ChatState:
         load_error = None
+        preset = None
         try:
-            history = runtime.history_store.load(username)
+            history, preset = runtime.history_store.load_conversation(username)
         except HistoryReadError as exc:
             history = []
             load_error = RESTORE_FAILED_MSG.format(detail=exc)
@@ -450,6 +450,7 @@ class ChatRegistry:
             history=history,
             usage_state=new_usage_state(),
             stage_state=dialogue_state.new_stage_state(),
+            preset=preset,
             load_error=load_error,
         )
 
@@ -479,7 +480,21 @@ class ChatRegistry:
                 self._states[username] = state
             epoch = state.epoch
             turn_token = runtime.history_store.start_turn(username)
-            return state, epoch, turn_token
+            return state, epoch, turn_token, state.preset
+
+    def accept_preset(
+        self, runtime: AppRuntime, username: str, state: ChatState, epoch: int,
+        turn_token: int, preset: ConversationPreset,
+    ) -> bool:
+        """受理点与清空串行化；预设写入先于 SSE start 和上游请求。"""
+        with self._lock:
+            if self._states.get(username) is not state or state.epoch != epoch:
+                return False
+            if state.preset is None:
+                if not runtime.history_store.save_preset(username, preset, turn_token):
+                    return False
+                state.preset = preset
+            return True
 
     def clear_account(self, runtime: AppRuntime, username: str) -> bool:
         """一致顺序的清空：先磁盘（推进保存计数），后内存（递增 epoch）。
@@ -499,6 +514,7 @@ class ChatRegistry:
             state = self._states.get(username)
             if state is not None:
                 state.history = []
+                state.preset = None
                 state.usage_state = new_usage_state()
                 state.stage_state = dialogue_state.new_stage_state()
                 state.load_error = None
@@ -519,6 +535,7 @@ class ChatRegistry:
             state = self._states.get(username)
             if state is not None:
                 state.history = []
+                state.preset = None
                 state.usage_state = new_usage_state()
                 state.stage_state = dialogue_state.new_stage_state()
                 state.load_error = None
@@ -776,7 +793,7 @@ class TurnSettings(BaseModel):
     thinking: bool | None = None
     provider_id: str | None = None
     model: str | None = None
-    answer_style: str | None = None
+    # 旧客户端的 answer_style 由 Pydantic 按额外字段忽略。
     reasoning_effort: str | None = None
     max_output_tokens: StrictInt | float | bool | None = None
     max_wait_seconds: StrictInt | float | bool | None = None
@@ -841,26 +858,19 @@ def _validate_web_limit(label: str, raw: object, lo: int, hi: int) -> int | None
     return raw
 
 
-def _resolve_turn_settings(runtime: AppRuntime, username: str, body: TurnSettings) -> dict:
+def _resolve_turn_settings(runtime: AppRuntime, body: TurnSettings) -> dict:
     """把前端提交的界面设置解析为核心调用参数。
 
     配置只来自当前注入的 runtime，不重新读取默认配置。区分"字段未提供"
     与"显式非法值"：显式提交（含空字符串）的非法服务商、模型、学段、
-    思考强度或解答风格一律 400，不静默换成其他模型或当成缺省；
+    思考强度一律 400，不静默换成其他模型或当成缺省；
     字段缺省时按默认值解析——服务商取默认项，客户端缺失时保留启动回退
     （由核心以 no_client 拒绝并展示启动提示）。
     """
     settings = runtime.settings
 
-    if body.level is not None:
-        if body.level not in LEVELS:
-            raise HTTPException(status_code=400, detail="无效的学段")
-        level = body.level
-    else:
-        # 数据库模式实时读库：在线更新学段后，下一次发送即生效
-        account = app_account_reader(runtime, username)
-        account_level = account.get("level") if account else None
-        level = account_level if account_level in LEVELS else "高中"
+    if body.level is not None and body.level not in LEVELS:
+        raise HTTPException(status_code=400, detail="无效的学段")
 
     if runtime.ui_providers:
         if body.provider_id is not None:
@@ -939,13 +949,6 @@ def _resolve_turn_settings(runtime: AppRuntime, username: str, body: TurnSetting
     else:
         effort = settings.reasoning_effort if settings is not None else "high"
 
-    if body.answer_style is not None:
-        answer_style = body.answer_style
-        if answer_style not in ANSWER_STYLES:
-            raise HTTPException(status_code=400, detail="无效的解答风格")
-    else:
-        answer_style = DEFAULT_ANSWER_STYLE
-
     thinking = (
         body.thinking
         if body.thinking is not None
@@ -974,10 +977,8 @@ def _resolve_turn_settings(runtime: AppRuntime, username: str, body: TurnSetting
     return {
         "client": active_client,
         "model": model,
-        "level": level,
         "thinking": thinking,
         "reasoning_effort": effort,
-        "answer_style": answer_style,
         "max_output_tokens": max_output_tokens,
         "max_wait_seconds": max_wait_seconds,
     }
@@ -1083,7 +1084,7 @@ def chat_event_stream(
             },
         )
         return
-    state, start_epoch, turn_token = turn
+    state, start_epoch, turn_token, preset = turn
     prepared: dict | None = None
     preview_id = None
 
@@ -1114,7 +1115,15 @@ def chat_event_stream(
         else:
             message = body.message
 
-        level = resolved["level"]
+        if preset is None:
+            level = body.level
+            if level is None:
+                account = app_account_reader(runtime, username)
+                account_level = account.get("level") if account else None
+                level = account_level if account_level in LEVELS else "高中"
+            mode = body.mode
+        else:
+            level, mode = preset.level, preset.mode
 
         last_live_tokens = None
         prev_answer = ""
@@ -1129,13 +1138,13 @@ def chat_event_stream(
             ip=ip,
             date=datetime.date.today().isoformat(),
             level=level,
-            mode=body.mode,
+            mode=mode,
+            opening_prompt=preset.system_prompt if preset else None,
             stage_state=state.stage_state,
             image_state=state.image_state,
             thinking=resolved["thinking"],
             model=resolved["model"],
             reasoning_effort=resolved["reasoning_effort"],
-            answer_style=resolved["answer_style"],
             active_client=resolved["client"],
             history_compressor=runtime.history_compressor,
             history_store=runtime.history_store,
@@ -1173,8 +1182,28 @@ def chat_event_stream(
                 return
 
             if event_type == "ready":
+                if turn_abort is not None and turn_abort.event.is_set():
+                    return
                 # start 携带本轮消息原文，供前端展示继续生成的指令
-                start_payload = {"message": message}
+                if preset is None:
+                    preset = ConversationPreset(level, mode, turn["opening_prompt"])
+                try:
+                    current = registry.accept_preset(
+                        runtime, username, state, start_epoch, turn_token, preset
+                    )
+                except (HistoryReadError, OSError):
+                    yield _sse("rejected", {
+                        "status": "preset_save_failed",
+                        "message": "⚠️ 会话设置保存失败，请重试或开启新对话。",
+                    })
+                    return
+                if not current:
+                    yield _sse("rejected", {
+                        "status": "conversation_changed",
+                        "message": "⚠️ 对话已变更，请刷新后重试。",
+                    })
+                    return
+                start_payload = {"message": message, "preset": preset.public_settings()}
                 if image_id and preview_store is not None and start_lock is not None:
                     with start_lock:
                         if state.epoch == start_epoch:
@@ -1690,7 +1719,11 @@ def create_api_app(
                                 headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
             state = app.state.registry.get_state(runtime, username)
             generation = app.state.generations.current(username)
-            result = {"history": list(state.history), "notice": state.load_error or ""}
+            result = {
+                "history": list(state.history),
+                "notice": state.load_error or "",
+                "preset": state.preset.public_settings() if state.preset else None,
+            }
             previews = app.state.previews.history(username, result["history"])
             if previews:
                 result["image_previews"] = previews
@@ -1753,10 +1786,8 @@ def create_api_app(
             ),
             "levels": list(LEVELS),
             "modes": list(MODES),
-            "answer_styles": list(ANSWER_STYLES),
             "default_level": level if level in LEVELS else "高中",
             "default_mode": MODE_INTERACTIVE,
-            "default_answer_style": DEFAULT_ANSWER_STYLE,
             "default_thinking": (
                 rt.settings.thinking if rt.settings is not None else False
             ),
@@ -1827,7 +1858,7 @@ def create_api_app(
                     status_code=400, detail="图片已失效，请重新选择或编辑后发送"
                 )
             image_id = body.image_id
-        resolved = _resolve_turn_settings(app.state.runtime, username, body)
+        resolved = _resolve_turn_settings(app.state.runtime, body)
         ip = (request.client.host if request.client else None) or "unknown"
         turn_abort = TurnAbort()
         if body.background:
@@ -1862,7 +1893,7 @@ def create_api_app(
         """继续生成：服务端历史 + build_continue_message + force_continue=True。"""
         if body.mode not in MODES:
             raise HTTPException(status_code=400, detail="不支持的模式")
-        resolved = _resolve_turn_settings(app.state.runtime, username, body)
+        resolved = _resolve_turn_settings(app.state.runtime, body)
         ip = (request.client.host if request.client else None) or "unknown"
         turn_abort = TurnAbort()
         if body.background:

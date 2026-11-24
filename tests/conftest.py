@@ -133,6 +133,7 @@ class MemoryHistoryStore:
         self._lock = threading.Lock()
         self._seqs: dict[str, int] = {}
         self._messages: dict[str, list[dict]] = {}
+        self._presets = {}
         self.save_attempts = 0
         self.clear_calls = 0
 
@@ -141,9 +142,20 @@ class MemoryHistoryStore:
             return self._seqs.get(safe_account_name(username), 0)
 
     def load(self, username: str | None) -> list[dict]:
+        return self.load_conversation(username)[0]
+
+    def load_conversation(self, username: str | None):
+        key = safe_account_name(username)
         with self._lock:
-            stored = copy.deepcopy(self._messages.get(safe_account_name(username), []))
-        return normalize_loaded_messages(stored)
+            stored = copy.deepcopy(self._messages.get(key, []))
+            return normalize_loaded_messages(stored), self._presets.get(key)
+
+    def save_preset(self, username, preset, turn_token):
+        key = safe_account_name(username)
+        with self._lock:
+            if turn_token != self._seqs.get(key, 0):
+                return False
+            return self._presets.setdefault(key, preset) == preset
 
     def save(
         self, history: list[dict], username: str | None, turn_token: int
@@ -162,6 +174,7 @@ class MemoryHistoryStore:
         key = safe_account_name(username)
         with self._lock:
             self._messages[key] = []
+            self._presets.pop(key, None)
             self._seqs[key] = self._seqs.get(key, 0) + 1
 
 

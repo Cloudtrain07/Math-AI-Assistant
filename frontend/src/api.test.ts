@@ -121,7 +121,6 @@ describe('聊天/继续生成的 HTTP 400 提示', () => {
     thinking: false,
     provider_id: null,
     model: 'deepseek-v4-flash',
-    answer_style: '完整步骤+答案',
     reasoning_effort: null,
     max_output_tokens: null,
     max_wait_seconds: null,

@@ -50,9 +50,15 @@ export interface RejectedPayload {
   message: string
 }
 
+export interface TeachingPreset {
+  level: string
+  mode: string
+}
+
 export interface StartPayload {
   /** 本轮消息原文；继续生成时为服务端构造的继续指令，仅用于展示 */
   message: string
+  preset?: TeachingPreset
   preview_id?: string
   preview_unavailable?: boolean
 }
@@ -61,12 +67,11 @@ export interface StartPayload {
  * reasoning_effort 为 null 表示当前模型不提供思考强度（后端按缺省处理）；
  * 两个覆盖值为 null 表示留空、沿用服务器 .env 配置，仅作用于本轮请求 */
 export interface TurnSettings {
-  mode: string
-  level: string
+  mode?: string
+  level?: string
   thinking: boolean
   provider_id: string | null
   model: string
-  answer_style: string
   reasoning_effort: string | null
   max_output_tokens: number | null
   max_wait_seconds: number | null
@@ -96,10 +101,8 @@ export interface SettingsInfo {
   default_provider: string | null
   levels: string[]
   modes: string[]
-  answer_styles: string[]
   default_level: string
   default_mode: string
-  default_answer_style: string
   default_thinking: boolean
   default_reasoning_effort: string
   /** 网页覆盖值的展示默认：输入框留空时提示沿用这两个服务器配置值 */
@@ -154,6 +157,7 @@ export async function fetchMe(): Promise<UserInfo | null> {
 
 export async function fetchHistory(): Promise<{
   history: ChatMessage[]
+  preset: TeachingPreset | null
   notice: string
   generation?: { id: string; history_length: number } | null
   image_previews?: { index: number; id: string }[]

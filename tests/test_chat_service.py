@@ -58,12 +58,10 @@ def test_prepare_api_messages_without_compression():
         history=history,
         level="高中",
         mode="解答模式",
-        answer_style=None,
         active_client=object(),
         history_compressor=compressor,
         image_data_url=None,
         stage=None,
-        mode_changed=False,
         max_history_messages=2,
     )
 
@@ -90,12 +88,10 @@ def test_prepare_api_messages_with_compression():
         history=history,
         level="高中",
         mode="解答模式",
-        answer_style=None,
         active_client=active_client,
         history_compressor=compressor,
         image_data_url=None,
         stage=None,
-        mode_changed=False,
         max_history_messages=2,
     )
 
@@ -890,9 +886,7 @@ def test_generate_reply_composes_stream_and_finalization(
         turn_token=history_store.start_turn(username),
         level="高中",
         mode="解答模式",
-        answer_style=None,
         stage=None,
-        mode_changed=False,
         thinking=True,
         reasoning_effort="high",
         model="test-model",
@@ -1141,7 +1135,6 @@ def test_run_chat_turn_without_gradio(scenario):
         thinking=True,
         model="test-model",
         reasoning_effort="high",
-        answer_style=None,
         active_client=client,
         history_compressor=compressor,
         history_store=history_store,

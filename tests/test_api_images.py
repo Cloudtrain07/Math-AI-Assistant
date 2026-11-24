@@ -399,7 +399,7 @@ def run_turn(api_runtime, registry, username: str, message: str, image_id: str |
     用于在生成器挂起点之间确定性地插入清空等操作，避免线程竞态。
     """
     body = ChatBody(message=message)
-    resolved = _resolve_turn_settings(api_runtime, username, body)
+    resolved = _resolve_turn_settings(api_runtime, body)
     stream = chat_event_stream(
         api_runtime, registry, username, body, "test", resolved, image_id=image_id
     )
@@ -419,7 +419,7 @@ def test_registry_epoch_guard_blocks_image_restore(api_runtime, tmp_path):
 
     turn = registry.begin_turn(api_runtime, "alice")
     assert turn is not None
-    turn_state, epoch, _token = turn
+    turn_state, epoch, _token, _preset = turn
 
     # 生成期间清空（busy）：epoch 递增、状态立即失效；文件延迟删除
     assert registry.clear_account(api_runtime, "alice") is True
@@ -447,7 +447,7 @@ def test_registry_sync_drops_replaced_file(api_runtime, tmp_path):
     image_id, path = store.save("alice", b"jpeg", ".jpg")
     assert registry.mount_pending_image("alice", state, state.epoch, image_id) is True
     turn = registry.begin_turn(api_runtime, "alice")
-    turn_state, epoch, _token = turn
+    turn_state, epoch, _token, _preset = turn
     registry.sync_image_state(
         "alice", turn_state, epoch, {"path": None, "fresh": False}
     )
@@ -463,7 +463,7 @@ def test_mount_rejected_when_cleared_between_begin_and_mount(api_runtime, tmp_pa
     image_id, path = store.save("alice", b"jpeg", ".jpg")
 
     turn = registry.begin_turn(api_runtime, "alice")
-    turn_state, epoch, _token = turn
+    turn_state, epoch, _token, _preset = turn
 
     # 清空发生在 begin_turn 与挂载之间：busy → 状态立即失效、索引移除、文件延迟删除
     assert registry.clear_account(api_runtime, "alice") is True
@@ -491,7 +491,7 @@ def test_mount_rejects_when_index_removed_but_file_lingers(api_runtime, tmp_path
     assert registry.mount_pending_image("alice", state, state.epoch, image_id) is True
 
     turn = registry.begin_turn(api_runtime, "alice")
-    turn_state, epoch, _token = turn
+    turn_state, epoch, _token, _preset = turn
     assert registry.clear_account(api_runtime, "alice") is True
     assert path.exists()  # 索引已移除，文件延迟删除
 
@@ -502,7 +502,7 @@ def test_mount_rejects_when_index_removed_but_file_lingers(api_runtime, tmp_path
         registry.release("alice")
         new_turn = registry.begin_turn(api_runtime, "alice")
         assert new_turn is not None
-        new_state, new_epoch, _token = new_turn
+        new_state, new_epoch, _token, _preset = new_turn
         # 新请求挂载旧图被拒绝，不恢复图片状态
         assert registry.mount_pending_image("alice", new_state, new_epoch, image_id) is False
         assert new_state.image_state["path"] is None
@@ -515,7 +515,7 @@ def test_mount_rejects_when_index_removed_but_file_lingers(api_runtime, tmp_path
     # 清空后新上传的合法图片仍可正常使用
     new_id, new_path = store.save("alice", b"new", ".jpg")
     turn3 = registry.begin_turn(api_runtime, "alice")
-    state3, epoch3, _token = turn3
+    state3, epoch3, _token, _preset = turn3
     assert registry.mount_pending_image("alice", state3, epoch3, new_id) is True
     assert state3.image_state["path"] == str(new_path)
     registry.sync_image_state(
@@ -564,7 +564,7 @@ def test_clear_image_then_new_mount_survives(api_runtime, tmp_path):
     # 新一轮挂新图：旧移除操作不可能再删掉它
     id_b, path_b = store.save("alice", b"b", ".jpg")
     turn = registry.begin_turn(api_runtime, "alice")
-    turn_state, epoch, _token = turn
+    turn_state, epoch, _token, _preset = turn
     assert registry.mount_pending_image("alice", turn_state, epoch, id_b) is True
 
     # 生成中移除被拒绝，新图不受影响
@@ -588,7 +588,7 @@ def test_clear_during_generation_defers_deletion_and_blocks_restore(env):
     path = store.resolve("alice", image_id)
 
     body = ChatBody(message="看图")
-    resolved = _resolve_turn_settings(api_runtime, "alice", body)
+    resolved = _resolve_turn_settings(api_runtime, body)
     stream = chat_event_stream(
         api_runtime,
         registry,

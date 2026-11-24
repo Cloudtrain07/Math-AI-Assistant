@@ -465,12 +465,7 @@ class BlockingQuotaStore(CountingDailyUsageStore):
 
 
 def test_clear_during_quota_check_denies_new_save_token(api_runtime):
-    """定点回归：begin_turn 捕获后、核心额度检查期间清空。
-
-    保存标记在本轮开始时（清空前）原子取得；清空推进保存计数后，
-    旧请求保存必然 stale——磁盘与内存均为空，旧轮次没有有效保存，
-    后续新问题不携带旧上下文；每日用量记录一次，不抹掉不重复。
-    """
+    """额度检查期间清空：旧轮次不能受理并写入预设。"""
     quota = BlockingQuotaStore()
     fake = FakeStreamClient()
     api_runtime.client = fake
@@ -505,17 +500,15 @@ def test_clear_during_quota_check_denies_new_save_token(api_runtime):
     assert not thread.is_alive()
 
     events = box["events"]
-    assert events[-1][0] == "done"
-    done = events[-1][1]
-    # 旧轮次没有取得清空后的新保存资格：实际保存被拦截，而非仅改文案
-    assert done["save_status"] == "stale"
-    assert "本次回答未保存" in done["save_note"]
-    assert "累计 0 tokens" in done["cumulative_usage"]
+    assert events[0][0] == "rejected"
+    assert events[0][1]["status"] == "conversation_changed"
+    assert not fake.calls
 
     # 磁盘与内存均为空
     assert history_store.load(username) == []
     state = registry.get_state(api_runtime, username)
     assert state.history == []
+    assert state.preset is None
     assert state.usage_state["total_tokens"] == 0
     assert state.stage_state == dialogue_state.new_stage_state()
     assert tc2.get("/api/history").json()["history"] == []
@@ -527,8 +520,8 @@ def test_clear_during_quota_check_denies_new_save_token(api_runtime):
     assert "旧上下文问题" not in contents
     assert contents[-1] == "清空后的新问题"
 
-    # 每日已产生用量：两轮各记录一次，未因清空抹掉或重复
-    assert [call[2] for call in quota.add_usage_calls] == [10, 20]
+    # 未受理的旧轮没有上游请求，只结算新轮用量。
+    assert [call[2] for call in quota.add_usage_calls] == [10]
 
 
 def test_done_save_status_failed(api_runtime):

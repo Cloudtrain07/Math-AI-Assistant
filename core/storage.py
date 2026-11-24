@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import uuid
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from core.math_format import normalize_math_text
@@ -32,6 +33,16 @@ _SAFE_NAME = re.compile(r"[^\w\u4e00-\u9fff-]")
 
 class HistoryReadError(Exception):
     """历史文件存在但无法正确读取（JSON 损坏、编码或权限问题）。"""
+
+
+@dataclass(frozen=True)
+class ConversationPreset:
+    level: str
+    mode: str
+    system_prompt: str
+
+    def public_settings(self) -> dict[str, str]:
+        return {"level": self.level, "mode": self.mode}
 
 
 def safe_account_name(username: str | None) -> str:
@@ -115,16 +126,52 @@ class HistoryStore:
             return guard.save_seq
 
     def load(self, username: str | None) -> list[dict]:
+        messages, _ = self.load_conversation(username)
+        return messages
+
+    def load_conversation(
+        self, username: str | None
+    ) -> tuple[list[dict], ConversationPreset | None]:
         """读取历史：文件缺失返回空列表；存在但读不了则报错并保留原文件。"""
-        path = self._history_path(username)
+        messages, preset = self._read_conversation(self._history_path(username))
+        return normalize_loaded_messages(messages), preset
+
+    def _read_conversation(self, path: Path) -> tuple[list[dict], ConversationPreset | None]:
         try:
-            raw_text = path.read_text(encoding="utf-8")
-            raw = json.loads(raw_text)
+            raw = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            return []
+            return [], None
         except (OSError, ValueError) as exc:
             raise HistoryReadError(f"历史文件读取失败：{exc}") from exc
-        return normalize_loaded_messages(raw)
+        if isinstance(raw, dict) and ("messages" in raw or "preset" in raw):
+            messages = raw.get("messages")
+            preset = raw.get("preset")
+            if not (
+                isinstance(messages, list)
+                and isinstance(preset, dict)
+                and all(
+                    isinstance(preset.get(key), str) and preset[key].strip()
+                    for key in ("level", "mode", "system_prompt")
+                )
+            ):
+                raise HistoryReadError("历史文件的会话预设或消息格式无效")
+            return messages, ConversationPreset(preset["level"], preset["mode"], preset["system_prompt"])
+        return raw if isinstance(raw, list) else [], None
+
+    def save_preset(
+        self, username: str | None, preset: ConversationPreset, turn_token: int
+    ) -> bool:
+        """在首轮受理时保存预设，保留原始历史和该轮的消息保存资格。"""
+        guard = self._guard(username)
+        with guard.lock:
+            if turn_token != guard.save_seq:
+                return False
+            path = self._history_path(username)
+            messages, existing = self._read_conversation(path)
+            if existing is not None:
+                return existing == preset
+            self._atomic_write(path, {"messages": messages, "preset": asdict(preset)})
+            return True
 
     def save(
         self, history: list[dict], username: str | None, turn_token: int
@@ -140,8 +187,10 @@ class HistoryStore:
             if turn_token != guard.save_seq:
                 return False
             path = self._history_path(username)
-            self._ensure_existing_readable(path)
-            self._atomic_write(path, filter_valid_messages(history))
+            _, preset = self._read_conversation(path)
+            messages = filter_valid_messages(history)
+            data = {"messages": messages, "preset": asdict(preset)} if preset else messages
+            self._atomic_write(path, data)
             guard.save_seq += 1
             return True
 
@@ -152,21 +201,7 @@ class HistoryStore:
             self._atomic_write(self._history_path(username), [])
             guard.save_seq += 1
 
-    def _ensure_existing_readable(self, path: Path) -> None:
-        """保存前检查现有历史文件可正确读取；损坏或权限问题则拒绝覆盖。
-
-        不依赖调用方是否先调用过 load()；文件不存在视为可保存。
-        """
-        try:
-            json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return
-        except (OSError, ValueError) as exc:
-            raise HistoryReadError(
-                f"现有历史文件无法读取，已阻止保存以避免覆盖：{exc}"
-            ) from exc
-
-    def _atomic_write(self, path: Path, messages: list[dict]) -> None:
+    def _atomic_write(self, path: Path, data: list[dict] | dict) -> None:
         """同目录独立临时文件，写完并关闭后 os.replace 替换正式文件。
 
         失败时尽力清理自己的临时文件并抛出原始错误；不触碰其他文件。
@@ -175,7 +210,7 @@ class HistoryStore:
         tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
         try:
             tmp.write_text(
-                json.dumps(messages, ensure_ascii=False, indent=2),
+                json.dumps(data, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             os.replace(tmp, path)

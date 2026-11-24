@@ -1,6 +1,7 @@
 
 from core import message_builder
 from core import dialogue_state
+from core.prompts import build_system_prompt
 from core.call_accounting import (
     CALL_TYPE_ANSWER,
     CALL_TYPE_RETRY,
@@ -39,15 +40,14 @@ def prepare_api_messages(
     history: list[dict],
     level: str,
     mode: str,
-    answer_style: str | None,
     active_client,
     history_compressor,
     image_data_url: str | None,
     stage: str | None,
-    mode_changed: bool,
     max_history_messages: int | None,
     turn_abort=None,
     call_recorder=None,
+    opening_prompt: str | None = None,
 ) -> list[dict]:
     """准备发送给 API 的消息列表。
 
@@ -68,9 +68,8 @@ def prepare_api_messages(
         history,
         level,
         mode,
-        answer_style,
+        opening_prompt=opening_prompt,
         stage=stage,
-        mode_changed=mode_changed,
         summary=summary,
         image_data_url=image_data_url,
         max_history_messages=max_history_messages,
@@ -532,9 +531,7 @@ def generate_reply(
     turn_token: int,
     level: str,
     mode: str,
-    answer_style: str | None,
     stage: str | None,
-    mode_changed: bool,
     thinking: bool,
     reasoning_effort: str,
     model: str,
@@ -549,6 +546,7 @@ def generate_reply(
     history_store,
     daily_usage_store,
     event_logger,
+    opening_prompt: str | None = None,
 ):
     """准备上下文、流式生成并收尾，交出进度事件和最终事件。
 
@@ -570,12 +568,11 @@ def generate_reply(
             history=history,
             level=level,
             mode=mode,
-            answer_style=answer_style,
             active_client=active_client,
             history_compressor=history_compressor,
             image_data_url=image_data_url,
+            opening_prompt=opening_prompt,
             stage=stage,
-            mode_changed=mode_changed,
             max_history_messages=max_history_messages,
             turn_abort=turn_abort,
             call_recorder=call_recorder,
@@ -815,7 +812,6 @@ def run_chat_turn(
     thinking: bool,
     model: str,
     reasoning_effort: str,
-    answer_style: str | None,
     active_client,
     history_compressor,
     history_store,
@@ -834,6 +830,7 @@ def run_chat_turn(
     max_wait_seconds: int | None = None,
     turn_abort=None,
     call_recorder=None,
+    opening_prompt: str | None = None,
 ):
     """从原始提问开始，交出拒绝、准备完成、流式和最终事件。
 
@@ -868,6 +865,9 @@ def run_chat_turn(
         yield {"type": "rejected", "turn": prepared}
         return
 
+    if opening_prompt is None:
+        opening_prompt = build_system_prompt(level, mode)
+    prepared["opening_prompt"] = opening_prompt
     yield {"type": "ready", "turn": prepared}
 
     for event in generate_reply(
@@ -878,9 +878,8 @@ def run_chat_turn(
         turn_token=prepared["turn_token"],
         level=level,
         mode=mode,
-        answer_style=answer_style,
+        opening_prompt=opening_prompt,
         stage=prepared["stage_state"]["stage"],
-        mode_changed=prepared["stage_state"]["mode_changed"],
         thinking=thinking,
         reasoning_effort=reasoning_effort,
         model=model,
