@@ -14,6 +14,7 @@ export interface UserInfo {
 }
 
 export interface ChatMessage {
+  reasoning_text?: string
   role: 'user' | 'assistant'
   content: string
 }
@@ -97,6 +98,7 @@ export interface ProviderOption {
 }
 
 export interface SettingsInfo {
+  reasoning_translation?: { service: string; max_units: number }
   providers: ProviderOption[]
   default_provider: string | null
   levels: string[]
@@ -126,6 +128,21 @@ async function readJson(resp: Response): Promise<any> {
   } catch {
     return null
   }
+}
+
+export async function translateReasoning(texts: string[], signal: AbortSignal): Promise<string[]> {
+  const resp = await fetch('/api/reasoning/translate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ texts }),
+    signal,
+  })
+  const body = await readJson(resp)
+  if (!resp.ok || !Array.isArray(body?.translations) || body.translations.length !== texts.length
+      || !body.translations.every((text: unknown) => typeof text === 'string' && text.trim())) {
+    throw new Error(typeof body?.detail === 'string' ? body.detail : '翻译失败，请重试。')
+  }
+  return body.translations
 }
 
 export async function login(

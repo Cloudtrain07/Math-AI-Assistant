@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import StreamMessage from './components/StreamMessage.vue'
+import ReasoningTranslation from './components/ReasoningTranslation.vue'
 import ImageEditorDialog from './components/ImageEditorDialog.vue'
 import AdminPanel from './components/AdminPanel.vue'
 import {
@@ -45,6 +46,7 @@ interface ChatEntry {
   role: 'user' | 'assistant'
   content: string
   reasoning: string
+  reasoningOpen?: boolean
   done: boolean
   /** 本会话内随消息发送的图片（仅当前页面内存，恢复历史没有此项） */
   imageUrl?: string
@@ -74,6 +76,32 @@ const loginError = ref('')
 const loggingIn = ref(false)
 
 const messages = ref<ChatEntry[]>([])
+const messageKeys = new WeakMap<ChatEntry, number>()
+let nextMessageKey = 0
+function messageKey(message: ChatEntry): number {
+  if (!messageKeys.has(message)) messageKeys.set(message, ++nextMessageKey)
+  return messageKeys.get(message)!
+}
+const autoTranslateThinking = ref(false)
+function preferenceKey(username: string) {
+  return `maa.translate-thinking.${encodeURIComponent(username)}`
+}
+watch(() => me.value?.username, username => {
+  try {
+    autoTranslateThinking.value = !!username && browserStorage()?.getItem(preferenceKey(username)) === '1'
+  } catch {
+    autoTranslateThinking.value = false
+  }
+}, { flush: 'sync' })
+function setThinkingTranslation(event: Event) {
+  const enabled = (event.target as HTMLInputElement).checked
+  for (const message of messages.value) message.reasoningOpen = enabled ? false : message.reasoningOpen
+  autoTranslateThinking.value = enabled
+  if (!me.value) return
+  try {
+    browserStorage()?.setItem(preferenceKey(me.value.username), enabled ? '1' : '0')
+  } catch { /* keep the current page preference */ }
+}
 const input = ref('')
 const sending = ref(false)
 const statusText = ref('')
@@ -468,7 +496,7 @@ async function restoreHistory(resumeCurrent = true) {
     messages.value = (resumeCurrent && data.generation ? data.history.slice(0, data.generation.history_length) : data.history).map((m) => ({
       role: m.role,
       content: m.content,
-      reasoning: '',
+      reasoning: m.role === 'assistant' && typeof m.reasoning_text === 'string' ? m.reasoning_text : '',
       done: true,
     }))
     for (const preview of data.image_previews ?? []) {
@@ -560,6 +588,30 @@ function followLatest() {
 function refreshJumpState() {
   const el = chatScroll.value
   if (el) showJump.value = shouldShowJumpToBottom(el)
+}
+
+function captureThinkingAnchor(): () => void {
+  const page = chatScroll.value
+  if (!page || stickToBottom) return refreshJumpState
+  const top = page.getBoundingClientRect().top
+  const bottom = top + page.clientHeight
+  // Skip the sticky header and anchor near the line the reader is following.
+  const readingLine = top + Math.min(160, page.clientHeight / 3)
+  const visible = [...page.querySelectorAll<HTMLElement>(
+    '.thinking[open] .stream-body > *, .bubble.answer .stream-body > *, .msg.user .bubble',
+  )].filter(node => {
+    const rect = node.getBoundingClientRect()
+    return rect.bottom > top && rect.top < bottom && rect.height > 0
+  })
+  const anchor = visible.find(node => node.getBoundingClientRect().bottom > readingLine) ?? visible.at(-1)
+  if (!anchor) return refreshJumpState
+  const position = anchor.getBoundingClientRect().top
+  return () => void nextTick(() => {
+    if (chatScroll.value === page && anchor.isConnected) {
+      page.scrollTop += anchor.getBoundingClientRect().top - position
+    }
+    refreshJumpState()
+  })
 }
 
 function onScroll() {
@@ -1159,6 +1211,10 @@ async function onClearClick() {
           <p class="panel-hint">
             两项留空沿用服务器配置，填写后用于发送与继续生成，刷新后复位。最大输出 token 可填 {{ OUTPUT_TOKENS_BOUNDS.min }}–{{ OUTPUT_TOKENS_BOUNDS.max }}。
           </p>
+          <label class="thinking-translation-setting">
+            <span><input type="checkbox" :checked="autoTranslateThinking" @change="setThinkingTranslation" /> 自动翻译思考</span>
+            <small>展开的思考文字片段会发送至 {{ settings?.reasoning_translation?.service ?? 'Bing 翻译（Microsoft Edge）' }}，翻译为简体中文。</small>
+          </label>
         </div>
       </details>
 
@@ -1182,7 +1238,7 @@ async function onClearClick() {
           <span class="mark" aria-hidden="true">∑</span>
           <p>输入数学问题开始提问。</p>
         </div>
-        <template v-for="(msg, i) in messages" :key="i">
+        <template v-for="(msg, i) in messages" :key="messageKey(msg)">
           <div v-if="msg.role === 'user'" class="msg user">
             <button class="chip copy-chip" type="button" @click="onCopy(msg, msg.content)">
               <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 7V4h9v9h-3M4 7h9v9H4z" /></svg>
@@ -1194,7 +1250,9 @@ async function onClearClick() {
             </div>
           </div>
           <div v-else class="msg assistant">
-            <details v-if="msg.reasoning" class="thinking" :class="{ streaming: !msg.done }" open>
+            <details v-if="msg.reasoning" class="thinking" :class="{ streaming: !msg.done }"
+              :open="msg.reasoningOpen ?? !autoTranslateThinking"
+              @toggle="msg.reasoningOpen = ($event.currentTarget as HTMLDetailsElement).open">
               <summary @click="onThinkingSummaryClick">
                 <svg viewBox="0 0 20 20" aria-hidden="true">
                   <path d="M10 3.2 12.2 8l5.1.5-3.8 3.4 1.1 5-4.6-2.7L5.4 16.9l1.1-5L2.7 8.5 7.8 8z" />
@@ -1202,7 +1260,9 @@ async function onClearClick() {
                 思考过程{{ msg.done ? '' : '（进行中）' }}
                 <span v-if="!msg.done" class="pulse" aria-hidden="true"></span>
               </summary>
-              <StreamMessage scope="think" :text="msg.reasoning" :done="msg.done" />
+              <ReasoningTranslation :text="msg.reasoning" :done="msg.done" :enabled="autoTranslateThinking"
+                :expanded="msg.reasoningOpen === true" :max-units="settings?.reasoning_translation?.max_units ?? 2000"
+                :capture-anchor="captureThinkingAnchor" />
             </details>
             <div class="bubble answer">
               <StreamMessage
@@ -1805,6 +1865,8 @@ select {
   color: var(--ink-3);
   font-size: 0.78rem;
 }
+.thinking-translation-setting { grid-column: 1 / -1; min-width: 0; }
+.thinking-translation-setting small { color: var(--ink-2); }
 
 /* ===== 聊天区：回答直接呈现在页面背景上，无卡片 ===== */
 .chat {

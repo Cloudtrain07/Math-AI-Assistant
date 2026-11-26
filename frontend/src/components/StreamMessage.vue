@@ -10,6 +10,7 @@ const props = defineProps<{
   done: boolean
   /** 用于生成稳定的调试键（观测器追踪公式节点） */
   scope: string
+  showPending?: boolean
 }>()
 
 const parsed = computed(() => parseStreaming(props.text, props.done))
@@ -160,6 +161,7 @@ function isText(it: InlineItem): it is Extract<InlineItem, { kind: 'text' }> {
         </template>
       </component>
     </template>
+    <span v-if="showPending && parsed.pending" class="pending-source">{{ parsed.pending }}</span>
   </div>
 </template>
 
@@ -168,6 +170,7 @@ function isText(it: InlineItem): it is Extract<InlineItem, { kind: 'text' }> {
   overflow-wrap: break-word;
   min-width: 0;
 }
+.pending-source { white-space: pre-wrap; overflow-wrap: anywhere; }
 .line {
   display: block;
 }

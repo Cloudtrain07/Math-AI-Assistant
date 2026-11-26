@@ -101,7 +101,9 @@ function findCodeSpanClose(src: string, from: number, run: number, limit: number
  * 行内公式只在单行内匹配：行结束仍无闭合符，该 $ 按普通文本释放，
  * 避免"价格 $5 和 $10"这类文本被误判后长期不可见。
  */
-function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: string } {
+function scanTokens(
+  src: string, done: boolean, protect?: (start: number, end: number) => void,
+): { tokens: RawToken[]; pending: string } {
   const tokens: RawToken[] = []
   let i = 0
   let textStart = 0
@@ -113,6 +115,7 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
   const holdPending = (at: number) => {
     pushText(at)
     pending = src.slice(at)
+    protect?.(at, src.length)
   }
 
   while (i < src.length) {
@@ -124,6 +127,7 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
       const lang = openLine.replace(/^[`~]+/, '').trim()
       if (lineEnd === -1) {
         tokens.push({ t: 'fence', lang, body: '', closed: false })
+        protect?.(i, src.length)
         i = src.length
         textStart = i
         break
@@ -136,6 +140,7 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
         const line = nl === -1 ? src.slice(j) : src.slice(j, nl)
         if (closeRe.test(line)) {
           tokens.push({ t: 'fence', lang, body: src.slice(lineEnd + 1, Math.max(lineEnd + 1, j - 1)), closed: true })
+          protect?.(i, nl === -1 ? src.length : nl)
           i = nl === -1 ? src.length : nl + 1
           closed = true
           break
@@ -145,6 +150,7 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
       }
       if (!closed) {
         tokens.push({ t: 'fence', lang, body: src.slice(lineEnd + 1), closed: false })
+        protect?.(i, src.length)
         i = src.length
       }
       textStart = i
@@ -155,6 +161,7 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
 
     // \$ 转义：整体留在文本里，由 markdown-it 输出字面 $
     if (ch === '\\' && src[i + 1] === '$') {
+      protect?.(i, i + 2)
       i += 2
       continue
     }
@@ -165,6 +172,7 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
         if (end !== -1) {
           pushText(i)
           tokens.push({ t: 'math', tex: src.slice(i + 2, end).trim(), display: true })
+          protect?.(i, end + 2)
           i = end + 2
           textStart = i
           continue
@@ -187,6 +195,7 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
         if (close !== -1) {
           pushText(i)
           tokens.push({ t: 'math', tex: src.slice(i + 1, close).trim(), display: false })
+          protect?.(i, close + 1)
           i = close + 1
           textStart = i
           continue
@@ -197,6 +206,7 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
         holdPending(i)
         return { tokens, pending }
       }
+      protect?.(i, lineEnd)
       i += 1
       continue
     }
@@ -208,6 +218,7 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
       if (end !== -1) {
         pushText(i)
         tokens.push({ t: 'math', tex: src.slice(i + 2, end).trim(), display })
+        protect?.(i, end + 2)
         i = end + 2
         textStart = i
         continue
@@ -232,6 +243,7 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
       const boundary = blankIdx === -1 ? src.length : blankIdx
       const close = findCodeSpanClose(src, i + run, run, boundary)
       if (close !== -1) {
+        protect?.(i, close + run)
         i = close + run
         continue
       }
@@ -239,6 +251,7 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
         holdPending(i)
         return { tokens, pending }
       }
+      protect?.(i, boundary)
       i = boundary
       continue
     }
@@ -248,6 +261,13 @@ function scanTokens(src: string, done: boolean): { tokens: RawToken[]; pending: 
 
   pushText(src.length)
   return { tokens, pending: '' }
+}
+
+/** Exact source ranges, including unfinished constructs that must stay local. */
+export function protectedStreamingRanges(src: string): { start: number; end: number }[] {
+  const ranges: { start: number; end: number }[] = []
+  scanTokens(src, false, (start, end) => ranges.push({ start, end }))
+  return ranges
 }
 
 type LineKind = 'blank' | 'para' | 'quote' | 'heading' | 'list'

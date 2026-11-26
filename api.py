@@ -125,7 +125,11 @@ import anyio
 from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, StrictInt
+from pydantic import BaseModel, Field, StrictInt, StrictStr
+from core.reasoning_translation import (
+    BingTranslator, MAX_CONCURRENT, MAX_PARTS, MAX_TEXT_UNITS,
+    SERVICE_NAME, TranslationError, validate_parts,
+)
 from starlette.concurrency import iterate_in_threadpool
 
 # 登录副作用与文案/格式化来自 core，本层不依赖任何界面层
@@ -766,6 +770,10 @@ def _require_local_admin(request: Request) -> str:
     if not _is_local_admin_request(request):
         raise HTTPException(status_code=403, detail="管理员功能仅限本机登录用户使用")
     return username
+
+
+class ReasoningTranslationBody(BaseModel):
+    texts: list[StrictStr] = Field(min_length=1, max_length=MAX_PARTS)
 
 
 class LoginBody(BaseModel):
@@ -1595,6 +1603,7 @@ def create_api_app(
     registry: ChatRegistry | None = None,
     image_store: TempImageStore | None = None,
     frontend_dir: Path | None = "default",
+    reasoning_translator=None,
 ) -> FastAPI:
     """组装 FastAPI 应用；会话与状态对象可注入，便于测试隔离。"""
     # 文档与接口清单均不提供：docs/redoc 已关闭，openapi.json 同样不挂载，
@@ -1606,6 +1615,8 @@ def create_api_app(
         openapi_url=None,
     )
     app.state.runtime = runtime
+    translate_reasoning = reasoning_translator if reasoning_translator is not None else BingTranslator()
+    active_translations = 0
     if sessions is not None:
         app.state.sessions = sessions
     elif runtime.database is not None:
@@ -1748,6 +1759,21 @@ def create_api_app(
             return {"ok": False, "message": "⚠️ 清空未成功，请稍后重试。"}
         return {"ok": True, "message": "🗑️ 已开启新对话。"}
 
+    @app.post("/api/reasoning/translate", dependencies=[Depends(_same_origin)])
+    async def translate_thoughts(body: ReasoningTranslationBody, username: str = Depends(_current_user)):
+        nonlocal active_translations
+        if not validate_parts(body.texts):
+            raise HTTPException(status_code=400, detail="翻译片段为空或超过长度限制。")
+        if active_translations >= MAX_CONCURRENT:
+            raise HTTPException(status_code=429, detail="翻译请求较多，请稍后重试。")
+        active_translations += 1
+        try:
+            return {"translations": await translate_reasoning(body.texts)}
+        except TranslationError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
+        finally:
+            active_translations -= 1
+
     @app.get("/api/settings")
     def read_settings(username: str = Depends(_current_user)):
         """界面设置清单：只含展示所需字段，全部来自当前注入的 runtime。
@@ -1802,6 +1828,7 @@ def create_api_app(
                 rt.settings.max_wait_seconds if rt.settings is not None else 600
             ),
             "startup_hint": rt.startup_hint,
+            "reasoning_translation": {"service": SERVICE_NAME, "max_units": MAX_TEXT_UNITS},
         }
 
     @app.post("/api/images", dependencies=[Depends(_same_origin)])
