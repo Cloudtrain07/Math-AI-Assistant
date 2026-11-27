@@ -15,6 +15,7 @@ from core.db.errors import SchemaVersionError
 from db_support import db_database, mysql_params  # noqa: F401  (pytest fixture 注册)
 
 EXPECTED_TABLES = {
+    "model_call_journal",
     "chat_conversations",
     "chat_images",
     "chat_active_images",
@@ -56,6 +57,7 @@ def _columns_of(db, table: str) -> dict[str, dict]:
 # 固定删表顺序：子表（外键引用方）先删，父表最后——无序集合迭代曾导致
 # 先删 accounts 时仍被 login_sessions 外键引用（MySQL 3730）而随机失败
 _DROP_ORDER = (
+    "model_call_journal",
     "chat_messages",
     "chat_active_images",
     "chat_images",
@@ -85,8 +87,8 @@ def _reset_to_v1_only(db) -> None:
 def test_empty_db_migration_applies_all_versions(db_database):
     """空库初始化：迁移到最新版本，v1/v2/v3 校验记录与 v2/v3 结构到位。"""
     applied = migrations._load_applied(db_database)
-    assert set(applied) == {1, 2, 3, 4}
-    assert migrations.MAX_SCHEMA_VERSION == 4
+    assert set(applied) == {1, 2, 3, 4, 5}
+    assert migrations.MAX_SCHEMA_VERSION == 5
     assert applied[1]["checksum"] == migrations._checksum(migrations.MIGRATIONS[0][3])
     assert applied[2]["checksum"] == migrations._checksum(migrations.MIGRATIONS[1][3])
     assert applied[3]["checksum"] == migrations._checksum(migrations.MIGRATIONS[2][3])
@@ -121,7 +123,7 @@ def test_run_migrations_returns_newly_applied_versions(db_database):
     for table in _DROP_ORDER:
         db_database.execute(f"DROP TABLE IF EXISTS {table}")
     newly = migrations.run_migrations(db_database)
-    assert newly == [1, 2, 3, 4]
+    assert newly == [1, 2, 3, 4, 5]
     again = migrations.run_migrations(db_database)
     assert again == []
 
@@ -150,7 +152,7 @@ def test_migration_recovers_after_interrupted_version_record(db_database):
     assert migrations._load_applied(db_database) == {}
     migrations.run_migrations(db_database)
     applied = migrations._load_applied(db_database)
-    assert set(applied) == {1, 2, 3, 4}
+    assert set(applied) == {1, 2, 3, 4, 5}
     assert applied[2]["checksum"] == migrations._checksum(migrations.MIGRATIONS[1][3])
     assert applied[3]["checksum"] == migrations._checksum(migrations.MIGRATIONS[2][3])
     assert _table_names(db_database) == EXPECTED_TABLES
@@ -173,7 +175,7 @@ def test_in_place_upgrade_from_v1(db_database):
     )
     # 原地升级：应用 v2+v3，v1/v2 校验记录保持
     newly = migrations.run_migrations(db_database)
-    assert newly == [2, 3, 4]
+    assert newly == [2, 3, 4, 5]
     applied = migrations._load_applied(db_database)
     assert applied[1]["checksum"] == migrations._checksum(migrations.MIGRATIONS[0][3])
     assert applied[2]["checksum"] == migrations._checksum(migrations.MIGRATIONS[1][3])
@@ -203,7 +205,7 @@ def test_upgrade_backfills_confirmable_v1_bases(db_database):
     db.execute("UPDATE account_usage_daily SET tokens_inc = 30"
                " WHERE event_date = '2026-01-10' AND account = 'hist1'")
     newly = migrations.run_migrations(db_database)
-    assert newly == [2, 3, 4]
+    assert newly == [2, 3, 4, 5]
     # 可确认的基数：标记回填为已导入；数字与增量原样保留
     row = db.query_one(
         "SELECT tokens_base, tokens_inc, tokens_base_imported"
@@ -302,7 +304,7 @@ def test_check_schema_rejects_stale_version(db_database):
 
 
 def test_v4_interrupted_migration_rejects_incompatible_existing_table(db_database):
-    db_database.execute("DELETE FROM schema_migrations WHERE version=4")
+    db_database.execute("DELETE FROM schema_migrations WHERE version>=4")
     db_database.execute("ALTER TABLE chat_images MODIFY data LONGBLOB NOT NULL")
     with pytest.raises(SchemaVersionError, match="表结构不一致"):
         migrations.run_migrations(db_database)
@@ -310,8 +312,35 @@ def test_v4_interrupted_migration_rejects_incompatible_existing_table(db_databas
 
 
 def test_v4_interrupted_migration_rejects_wrong_foreign_key(db_database):
-    db_database.execute("DELETE FROM schema_migrations WHERE version=4")
+    db_database.execute("DELETE FROM schema_migrations WHERE version>=4")
     db_database.execute("ALTER TABLE chat_messages DROP FOREIGN KEY fk_chat_message_image")
     with pytest.raises(SchemaVersionError, match="表结构不一致"):
         migrations.run_migrations(db_database)
     assert 4 not in migrations._load_applied(db_database)
+
+
+def test_v5_upgrade_preserves_existing_events_and_detects_drift(db_database, monkeypatch):
+    _reset_to_v1_only(db_database)
+    with monkeypatch.context() as patch:
+        patch.setattr(migrations, "MIGRATIONS", migrations.MIGRATIONS[:4])
+        assert migrations.run_migrations(db_database) == [2, 3, 4]
+    assert "turn_id" not in _columns_of(db_database, "question_events")
+    assert "turn_id" not in _columns_of(db_database, "model_calls")
+    db_database.execute("INSERT INTO question_events (account,event_date,created_at) VALUES ('old','2026-01-01',UTC_TIMESTAMP())")
+    db_database.execute(
+        "INSERT INTO model_calls (call_id,account,call_type,total_tokens,usage_source,status,event_date,created_at) "
+        "VALUES ('old-call','old','answer',42,'api_reported','completed','2026-01-01',UTC_TIMESTAMP())"
+    )
+    before = {i: migrations._load_applied(db_database)[i]['checksum'] for i in range(1, 5)}
+    assert migrations.run_migrations(db_database) == [5]
+    assert {i: migrations._load_applied(db_database)[i]['checksum'] for i in range(1, 5)} == before
+    assert db_database.query_one("SELECT turn_id FROM question_events WHERE account='old'")['turn_id'] is None
+    assert db_database.query_one("SELECT turn_id,total_tokens FROM model_calls WHERE call_id='old-call'") == {
+        "turn_id": None, "total_tokens": 42,
+    }
+    assert migrations.run_migrations(db_database) == []
+    db_database.execute("DELETE FROM schema_migrations WHERE version=5")
+    db_database.execute("ALTER TABLE model_call_journal MODIFY total_tokens BIGINT NULL")
+    with pytest.raises(SchemaVersionError, match="日志表结构不一致"):
+        migrations.run_migrations(db_database)
+    assert 5 not in migrations._load_applied(db_database)

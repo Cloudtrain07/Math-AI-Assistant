@@ -15,6 +15,8 @@ export interface UserInfo {
 
 export interface ChatMessage {
   reasoning_text?: string
+  turn_id?: string
+  status?: string
   role: 'user' | 'assistant'
   content: string
 }
@@ -31,6 +33,7 @@ export interface DonePayload {
   save_note: string
   save_status: string | null
   turn_id?: string
+  generation_status?: string
   daily_status: string | null
   daily_note: string
   daily_used: number | null
@@ -63,6 +66,7 @@ export interface StartPayload {
   preset?: TeachingPreset
   preview_id?: string
   preview_unavailable?: boolean
+  turn_id?: string
 }
 
 /** 单轮界面设置：随聊天/继续生成请求提交，后端验证后选择对应客户端。
@@ -187,6 +191,22 @@ export async function fetchHistory(): Promise<{
   // 失败若被吞成空历史，界面像新对话而服务端旧历史仍在（模型记得旧对话）。
   if (!resp.ok) throw new Error(`读取聊天记录失败（HTTP ${resp.status}）`)
   return await resp.json()
+}
+
+/** 按原轮次读取已保存结果；此请求不会发起模型调用。 */
+export async function fetchTurn(turnId: string): Promise<{
+  turn_id: string
+  status: string
+  messages: ChatMessage[]
+  history_length: number
+  preview_id?: string
+  retry_save_available?: boolean
+}> {
+  const resp = await fetch(`/api/chat/turn/${encodeURIComponent(turnId)}`)
+  const body = await readJson(resp)
+  if (!resp.ok) throw new TurnHttpError(typeof body?.detail === 'string' ? body.detail : `读取回答失败（HTTP ${resp.status}）`, resp.status)
+  if (!body || !Array.isArray(body.messages) || typeof body.status !== 'string') throw new Error('读取回答失败：返回格式无效')
+  return body
 }
 
 export async function clearConversation(): Promise<{

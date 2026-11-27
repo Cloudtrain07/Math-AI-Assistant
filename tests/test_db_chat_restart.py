@@ -149,6 +149,12 @@ def test_old_previews_and_actual_followup_image_survive_process_restart(db_datab
         history = _assert_previews(client, [red, blue])
         assert history['active_preview_id'] == history['image_previews'][-1]['id']
         assert history['preset'] == {'level': '初中', 'mode': '互动模式'}
+        replay = client.post('/api/chat', json={'action': 'attach', 'generation_id': 'restart-A'})
+        assert replay.status_code == 200
+        restored_events = dict(parse_sse(replay.text))
+        assert restored_events['start']['preview_id'] == history['image_previews'][0]['id']
+        assert restored_events['done']['image_kept']
+        assert client.get('/api/history').json()['active_preview_id'] == history['image_previews'][-1]['id']
         answers = [message for message in history['history'] if message['role'] == 'assistant']
         assert [answer['reasoning_text'] for answer in answers] == ['思考A', '思考B']
         translated = client.post('/api/reasoning/translate', json={'texts': [answers[-1]['reasoning_text']]})

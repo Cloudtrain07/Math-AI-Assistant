@@ -12,6 +12,7 @@ import {
   clearConversation,
   continueChat,
   fetchHistory,
+  fetchTurn,
   fetchMe,
   fetchSettings,
   login as apiLogin,
@@ -57,6 +58,8 @@ interface ChatEntry {
   retrySaveTurnId?: string
   retryingSave?: boolean
   retrySaveMessage?: string
+  turnId?: string
+  turnStatus?: string
 }
 
 /** 待发送图片：始终保留原始文件，重新编辑从原图+参数恢复 */
@@ -498,11 +501,14 @@ async function restoreHistory(resumeCurrent = true) {
     if (epoch !== restoreEpoch) return
     preset.value = data.preset ?? null
     if (resumeCurrent) composerOpen.value = false
-    messages.value = (resumeCurrent && data.generation ? data.history.slice(0, data.generation.history_length) : data.history).map((m) => ({
+    const hasPersistedTurn = !!data.generation && data.history.some(m => m.turn_id === data.generation?.id)
+    messages.value = (resumeCurrent && data.generation && !hasPersistedTurn ? data.history.slice(0, data.generation.history_length) : data.history).map((m) => ({
       role: m.role,
       content: m.content,
       reasoning: m.role === 'assistant' && typeof m.reasoning_text === 'string' ? m.reasoning_text : '',
       done: true,
+      turnId: m.turn_id,
+      turnStatus: m.role === 'assistant' ? m.status : undefined,
     }))
     for (const preview of data.image_previews ?? []) {
       const entry = messages.value[preview.index]
@@ -811,7 +817,8 @@ async function runTurn(
   const submittedAtRevision = readerRevision
   const submittedAtTop = chatScroll.value?.scrollTop ?? 0
   setStatus('')
-  const assistant = reactive<ChatEntry>({
+  const existingAssistant = kind === 'resume' ? messages.value.find(m => m.role === 'assistant' && m.turnId === resumeId) : undefined
+  const assistant = existingAssistant ?? reactive<ChatEntry>({
     role: 'assistant',
     content: '',
     reasoning: '',
@@ -819,7 +826,7 @@ async function runTurn(
   })
   // 气泡在 start 事件后才显示：被拒（含无可继续题目）时不显示任何气泡
   activeAssistant.value = assistant
-  let assistantShown = false
+  let assistantShown = !!existingAssistant
   const showBubbles = (userContent: string, imageUrl?: string) => {
     messages.value.push({
       role: 'user',
@@ -869,6 +876,7 @@ async function runTurn(
 
   const requestSettings = currentTurnSettings(limits)
   generationId = resumeId || Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
+  let turnId = resumeId || generationId
   const onDelta = (d: { answer: string; reasoning: string }) => {
     if (firstDeltaAt === null && (d.answer || d.reasoning)) {
       firstDeltaAt = performance.now()
@@ -886,6 +894,11 @@ async function runTurn(
       generationId,
       imageId,
       onStart: (payload: StartPayload) => {
+        turnId = payload.turn_id || turnId
+        assistant.turnId = turnId
+        assistant.turnStatus = 'running'
+        assistant.done = false
+        accepted.value = true
         if (payload.preset) preset.value = payload.preset
         if (!assistantShown) {
           accepted.value = true
@@ -925,7 +938,7 @@ async function runTurn(
         : kind === 'continue' ? await continueChat(requestSettings, handlers)
         : await attachGeneration(generationId, handlers)
     } catch (err) {
-      if (err instanceof TurnHttpError) throw err
+      if (err instanceof TurnHttpError && err.status !== 404) throw err
       if (controller.signal.aborted) {
         if (!reconnectRequested) throw err
         reconnectRequested = false
@@ -934,8 +947,14 @@ async function runTurn(
       }
       // A lost response can follow an accepted start. Keep trying the same id.
       for (;;) {
-        if (controller.signal.aborted) throw err
+        if (controller.signal.aborted) {
+          if (!reconnectRequested) throw err
+          reconnectRequested = false
+          controller = new AbortController()
+          handlers.signal = controller.signal
+        }
         try {
+          if (err instanceof TurnHttpError && err.status === 404) throw err
           if (stopRequested) await stopGeneration(generationId)
           result = await attachGeneration(generationId, handlers)
           break
@@ -967,10 +986,11 @@ async function runTurn(
       assistant.content = d.answer
       assistant.reasoning = d.reasoning_text
       assistant.done = true
+      assistant.turnStatus = d.generation_status === 'interrupted' ? 'interrupted' : 'completed'
       if (d.save_status === 'failed' && d.turn_id) assistant.retrySaveTurnId = d.turn_id
       assistant.speedSummary = (d.error ? '未完成 · ' : '') + (formatAvgSpeed(d) || (d.completion_tokens != null ? `输出${d.tok_s_estimated ? '约 ' : ' '}${d.completion_tokens} tokens` : ''))
       // done ≠ 全部成功：状态种类由结构化字段判定（模型错误/空回答/截断/保存失败/stale/用量失败）
-      setStatus([composeNotice(d), previewUnavailable ? '图片预览未能保留，刷新后无法恢复这张图片。' : ''].filter(Boolean).join('\n'), previewUnavailable && classifyDone(d) === 'success' ? 'warn' : classifyDone(d))
+      setStatus([d.generation_status === 'interrupted' ? '回答已中断，可手动继续生成。' : '', composeNotice(d), previewUnavailable ? '图片预览未能保留，刷新后无法恢复这张图片。' : ''].filter(Boolean).join('\n'), (previewUnavailable || d.generation_status === 'interrupted') && classifyDone(d) === 'success' ? 'warn' : classifyDone(d))
       usageText.value = [d.cumulative_usage, composeDaily(d)]
         .filter(Boolean)
         .join('\n')
@@ -983,16 +1003,42 @@ async function runTurn(
     }
   } catch (err) {
     if (err instanceof TurnHttpError && err.status === 404) {
-      reconcileHistory = true
-    }
-    if (assistant.content || assistant.reasoning) assistant.speedSummary = `未完成 · ${liveSummary(assistant)}`
-    assistant.done = true
-    if (controller?.signal.aborted) {
-      setStatus('已停止接收。未完成的回答不会写入历史。', 'stopped')
+      try {
+        let saved = await fetchTurn(turnId)
+        while (saved.status === 'running') {
+          setStatus('正在等待原回答保存…', 'warn')
+          await new Promise(resolve => setTimeout(resolve, 2000))
+          if (controller?.signal.aborted && !reconnectRequested) throw new Error('已停止恢复回答。')
+          saved = await fetchTurn(turnId)
+        }
+        const userMessage = saved.messages.find(m => m.role === 'user')
+        const answerMessage = saved.messages.find(m => m.role === 'assistant')
+        if (!assistantShown && userMessage) {
+          showBubbles(userMessage.content, saved.preview_id ? previewUrl(saved.preview_id) : undefined)
+        }
+        if (answerMessage) {
+          assistant.content = answerMessage.content
+          assistant.reasoning = answerMessage.reasoning_text || ''
+          assistant.turnId = saved.turn_id
+          assistant.turnStatus = saved.status
+          if (saved.retry_save_available) assistant.retrySaveTurnId = saved.turn_id
+          assistant.done = true
+          setStatus(saved.status === 'interrupted' ? '回答已中断，可手动继续生成。' : saved.status === 'completed' ? '已恢复保存的回答。' : '已恢复本轮记录。', saved.status === 'interrupted' ? 'warn' : 'info')
+        } else reconcileHistory = true
+      } catch (lookupError) {
+        assistant.done = true
+        setStatus(lookupError instanceof Error ? lookupError.message : '读取回答失败，请重试。', 'error')
+      }
     } else {
-      const message = err instanceof Error ? err.message : '连接中断，请稍后重试。'
-      if (!accepted.value && kind === 'chat') showComposerError(message)
-      else setStatus(message, 'error')
+      if (assistant.content || assistant.reasoning) assistant.speedSummary = `未完成 · ${liveSummary(assistant)}`
+      assistant.done = true
+      if (controller?.signal.aborted) {
+        setStatus('已停止接收，请重新加载对话查看已保存内容。', 'stopped')
+      } else {
+        const message = err instanceof Error ? err.message : '连接中断，请稍后重试。'
+        if (!accepted.value && kind === 'chat') showComposerError(message)
+        else setStatus(message, 'error')
+      }
     }
   } finally {
     stopElapsedTimer()
@@ -1318,6 +1364,7 @@ async function onClearClick() {
               <p v-if="stopError" class="turn-error" role="alert">{{ stopError }}</p>
             </div>
             <div v-if="msg.speedSummary" class="gen-speed">{{ msg.speedSummary }}</div>
+            <div v-if="msg.turnStatus === 'interrupted'" class="gen-speed" role="status">回答已中断，可手动继续生成。</div>
             <div v-if="msg.retrySaveTurnId || msg.retrySaveMessage" class="msg-actions" role="status">
               <span>{{ msg.retrySaveMessage || '回答未保存到聊天记录。' }}</span>
               <button v-if="msg.retrySaveTurnId" class="chip" type="button"

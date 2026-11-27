@@ -18,12 +18,12 @@ from __future__ import annotations
 
 import datetime
 
-from core.call_accounting import countable_tokens
+from core.call_accounting import CallRecord, countable_tokens
 from core.db.connection import Database
 
 _CALL_TYPES = ("answer", "summary", "retry")
 _USAGE_SOURCES = ("api_reported", "estimated", "unknown")
-_STATUSES = ("completed", "failed", "cancelled", "in_flight")
+_STATUSES = ("completed", "failed", "cancelled", "in_flight", "interrupted")
 
 
 def _utcnow() -> datetime.datetime:
@@ -138,6 +138,45 @@ class DbUsageStore:
         )
         return self.get_logins(date)
 
+    def start_call(self, record) -> None:
+        """Persist a prepared call before the SDK can dispatch; this is not a confirmed call."""
+        self._db.execute(
+            "INSERT INTO model_call_journal (call_id,turn_id,account,event_date,call_type,"
+            "provider,model,usage_source,status,state,created_at) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,'unknown','in_flight','prepared',%s)",
+            (record.call_id, record.turn_id, record.account, record.event_date,
+             record.call_type, record.provider, record.model, _utcnow()),
+        )
+
+    def observe_call(self, record) -> None:
+        """Persist each observed usage snapshot before returning it to the consumer."""
+        state = ('pending' if record.usage_source != 'unknown' else
+                 'observed' if record.confirmed else 'prepared')
+        self._db.execute(
+            "UPDATE model_call_journal SET prompt_tokens=%s,completion_tokens=%s,"
+            "total_tokens=%s,usage_source=%s,status=%s,state=%s "
+            "WHERE call_id=%s AND state <> 'settled'",
+            (record.prompt_tokens, record.completion_tokens, record.total_tokens,
+             record.usage_source, record.status, state, record.call_id),
+        )
+
+    def recover_pending(self) -> int:
+        """Settle durable observations without issuing any upstream model requests."""
+        rows = self._db.query_all(
+            "SELECT * FROM model_call_journal WHERE state IN ('pending','observed') ORDER BY created_at,call_id"
+        )
+        for row in rows:
+            record = CallRecord(
+                call_id=row['call_id'], turn_id=row['turn_id'], account=row['account'],
+                event_date=str(row['event_date']), call_type=row['call_type'],
+                provider=row['provider'], model=row['model'],
+                prompt_tokens=row['prompt_tokens'], completion_tokens=row['completion_tokens'],
+                total_tokens=row['total_tokens'], usage_source=row['usage_source'],
+                status='interrupted' if row['status'] == 'in_flight' else row['status'], confirmed=True,
+            )
+            self.settle_turn(record.event_date, record.account, [record])
+        return len(rows)
+
     def settle_turn(
         self, date: str, username: str, records: list, *, _fail_after_calls: bool = False
     ) -> dict:
@@ -163,6 +202,14 @@ class DbUsageStore:
         with self._db.transaction() as cursor:
             added_tokens = 0
             for record in records:
+                cursor.execute("SELECT state FROM model_call_journal WHERE call_id=%s FOR UPDATE", (record.call_id,))
+                journal = cursor.fetchone()
+                if journal and journal['state'] == 'settled':
+                    continue
+                # A prepared request may never have reached the network. Preserve it
+                # as unknown instead of claiming it is a confirmed model call.
+                if journal and journal['state'] == 'prepared' and not record.confirmed:
+                    continue
                 call_type = record.call_type
                 if call_type not in _CALL_TYPES:
                     raise ValueError(f"未知的调用类型：{call_type}")
@@ -171,8 +218,8 @@ class DbUsageStore:
                 cursor.execute(
                     "INSERT INTO model_calls (call_id, account, call_type, provider,"
                     " model, prompt_tokens, completion_tokens, total_tokens,"
-                    " usage_source, status, event_date, created_at)"
-                    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
+                    " usage_source, status, event_date, created_at, turn_id)"
+                    " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)"
                     " ON DUPLICATE KEY UPDATE call_id = call_id",
                     (
                         record.call_id,
@@ -187,12 +234,15 @@ class DbUsageStore:
                         record.status,
                         date,
                         now,
+                        getattr(record, "turn_id", None),
                     ),
                 )
                 if cursor.rowcount == 1:
                     counted = countable_tokens(record)
                     if counted is not None:
                         added_tokens += int(counted)
+                if journal:
+                    cursor.execute("UPDATE model_call_journal SET state='settled' WHERE call_id=%s", (record.call_id,))
             if _fail_after_calls:
                 # 测试注入点：明细已写入、汇总未完成时失败，验证整笔回滚
                 raise RuntimeError("模拟明细写入后、汇总完成前失败")

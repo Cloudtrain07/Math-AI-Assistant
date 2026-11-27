@@ -186,6 +186,12 @@ def build_runtime(
     if database is not None:
         from core.db.chat_store import DbChatStore
         chat_store = DbChatStore(database)
+        # The supported deployment runs one application worker.  Any unfinished
+        # rows at startup belong to the prior process and cannot resume upstream.
+        chat_store.recover_interrupted()
+        recover_usage = getattr(daily_usage_store, "recover_pending", None)
+        if recover_usage is not None:
+            recover_usage()
 
     return AppRuntime(
         data_dir=data_dir,

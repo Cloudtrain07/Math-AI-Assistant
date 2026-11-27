@@ -458,6 +458,53 @@ def _run_migration_4(db) -> None:
             raise SchemaVersionError(f"迁移 4 外键结构不一致：{name}")
 
 
+# v5 preserves all existing usage rows and journals call observations independently
+# from their settlement, because MySQL DDL and a running request can be interrupted.
+_MIGRATION_5_STATEMENTS = [
+    "ALTER TABLE question_events ADD COLUMN turn_id VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NULL",
+    "ALTER TABLE model_calls ADD COLUMN turn_id VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NULL",
+    """CREATE TABLE IF NOT EXISTS model_call_journal (
+      call_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+      turn_id VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NULL,
+      account VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+      event_date DATE NOT NULL, call_type VARCHAR(20) NOT NULL,
+      provider VARCHAR(100) NULL, model VARCHAR(100) NULL,
+      prompt_tokens INT NULL, completion_tokens INT NULL, total_tokens INT NULL,
+      usage_source VARCHAR(20) NOT NULL, status VARCHAR(20) NOT NULL,
+      state VARCHAR(20) NOT NULL, created_at DATETIME NOT NULL,
+      INDEX idx_journal_pending (state)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+]
+
+
+def _run_migration_5(db) -> None:
+    for table, sql in zip(("question_events", "model_calls"), _MIGRATION_5_STATEMENTS[:2]):
+        if not _column_exists(db, table, "turn_id"):
+            db.execute(sql)
+        column = db.query_one(
+            "SELECT COLUMN_TYPE, IS_NULLABLE, COLLATION_NAME FROM information_schema.columns"
+            " WHERE table_schema=DATABASE() AND table_name=%s AND column_name='turn_id'", (table,)
+        )
+        if (column["COLUMN_TYPE"].lower(), column["IS_NULLABLE"], column["COLLATION_NAME"]) != ("varchar(100)", "YES", "ascii_bin"):
+            raise SchemaVersionError(f"迁移 5 列结构不一致：{table}.turn_id")
+    db.execute(_MIGRATION_5_STATEMENTS[2])
+    cols = db.query_all("SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLLATION_NAME FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='model_call_journal'")
+    expected = {
+        "call_id": ("char(36)", "NO", "ascii_bin"), "turn_id": ("varchar(100)", "YES", "ascii_bin"),
+        "account": ("varchar(32)", "NO", "utf8mb4_bin"), "event_date": ("date", "NO", None),
+        "call_type": ("varchar(20)", "NO", "utf8mb4_unicode_ci"), "provider": ("varchar(100)", "YES", "utf8mb4_unicode_ci"),
+        "model": ("varchar(100)", "YES", "utf8mb4_unicode_ci"), "prompt_tokens": ("int", "YES", None),
+        "completion_tokens": ("int", "YES", None), "total_tokens": ("int", "YES", None),
+        "usage_source": ("varchar(20)", "NO", "utf8mb4_unicode_ci"), "status": ("varchar(20)", "NO", "utf8mb4_unicode_ci"),
+        "state": ("varchar(20)", "NO", "utf8mb4_unicode_ci"), "created_at": ("datetime", "NO", None),
+    }
+    actual = {r["COLUMN_NAME"]: (r["COLUMN_TYPE"].lower(), r["IS_NULLABLE"], r["COLLATION_NAME"]) for r in cols}
+    table = db.query_one("SELECT ENGINE FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='model_call_journal'")
+    indexes = db.query_all("SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME, SEQ_IN_INDEX FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='model_call_journal'")
+    if actual != expected or not table or table['ENGINE'].lower() != 'innodb' or not any(r['INDEX_NAME']=='PRIMARY' and r['NON_UNIQUE']==0 and r['COLUMN_NAME']=='call_id' for r in indexes) or not any(r['INDEX_NAME']=='idx_journal_pending' and r['COLUMN_NAME']=='state' for r in indexes):
+        raise SchemaVersionError("迁移 5 日志表结构不一致")
+
+
 # (版本, 名称, 执行函数, 校验输入)。校验输入是对该迁移全部 SQL 文本的
 # 规范化列表，保证同一迁移在任何环境校验值一致。
 MIGRATIONS: list[tuple[int, str, Callable, list[str]]] = [
@@ -465,6 +512,7 @@ MIGRATIONS: list[tuple[int, str, Callable, list[str]]] = [
     (2, "imported_flags_and_exact_ids", _run_migration_2, [sql for sql, _ in _MIGRATION_2_STEPS]),
     (3, "backfill_imported_flags", lambda db: _run_statements(db, _MIGRATION_3_STATEMENTS), _MIGRATION_3_STATEMENTS),
     (4, "chat_persistence", _run_migration_4, _MIGRATION_4_STATEMENTS),
+    (5, "durable_call_accounting", _run_migration_5, _MIGRATION_5_STATEMENTS),
 ]
 
 MAX_SCHEMA_VERSION = MIGRATIONS[-1][0]

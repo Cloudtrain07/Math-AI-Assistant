@@ -56,6 +56,9 @@ class CallRecord:
     total_tokens: int | None = None
     usage_source: str = USAGE_SOURCE_UNKNOWN
     status: str = "in_flight"
+    turn_id: str | None = None
+    confirmed: bool = False
+    _store: object = field(default=None, repr=False, compare=False)
 
     def set_usage(self, usage) -> None:
         """登记接口报告的用量：字段缺失保留 NULL；明确报 0 按报告的 0 保存。
@@ -76,12 +79,23 @@ class CallRecord:
             self.total_tokens = total
         if total is not None or prompt is not None or completion is not None:
             self.usage_source = USAGE_SOURCE_API
+            self.confirmed = True
+            self.persist()
 
     def set_estimated_total(self, total: int) -> None:
         """中断回答的程序估算：只在尚无接口用量时标记来源 estimated。"""
         if self.total_tokens is None:
             self.total_tokens = int(total)
             self.usage_source = USAGE_SOURCE_ESTIMATED
+            self.persist()
+
+    def persist(self) -> None:
+        if self._store is not None:
+            self._store.observe_call(self)
+
+    def mark_confirmed(self) -> None:
+        self.confirmed = True
+        self.persist()
 
 
 def countable_tokens(record: CallRecord) -> int | None:
@@ -105,6 +119,8 @@ class TurnCallRecorder:
     username: str
     event_date: str
     records: list[CallRecord] = field(default_factory=list)
+    turn_id: str | None = None
+    durable_store: object = None
     settled: bool = False
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -119,7 +135,11 @@ class TurnCallRecorder:
             event_date=self.event_date,
             provider=provider,
             model=model,
+            turn_id=self.turn_id,
+            _store=self.durable_store,
         )
+        if self.durable_store is not None:
+            self.durable_store.start_call(record)
         with self._lock:
             self.records.append(record)
         return record

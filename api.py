@@ -439,6 +439,7 @@ class ChatRegistry:
     def __init__(self, image_store: TempImageStore | None = None) -> None:
         self._states: dict[str, ChatState] = {}
         self._busy: set[str] = set()
+        self._active_turn_ids: dict[str, str] = {}
         self._lock = threading.Lock()
         self._image_store = image_store
         # 生成中清空时暂存的待删文件路径（精确路径，不含清空后的新上传）；
@@ -685,6 +686,7 @@ class ChatRegistry:
         """
         with self._lock:
             self._busy.discard(username)
+            self._active_turn_ids.pop(username, None)
             deferred = self._deferred_image_deletes.pop(username, None)
             if deferred and self._image_store is not None:
                 # 只删清空时记录的精确路径：此后新轮次挂载的是新上传文件，
@@ -1113,9 +1115,11 @@ def chat_event_stream(
     随 run_chat_turn 进入核心；正常完成的结算在核心收尾事务内提交，
     中止/断连路径在本层 finally 补记已发出的请求明细（只写明细不动日账）。
     """
+    turn_id = getattr(body, "generation_id", None) or str(uuid.uuid4())
     if call_recorder is None:
         call_recorder = TurnCallRecorder(
-            username=username, event_date=datetime.date.today().isoformat()
+            username=username, event_date=datetime.date.today().isoformat(),
+            turn_id=turn_id, durable_store=runtime.daily_usage_store if runtime.database is not None else None,
         )
     try:
         if start_lock is None:
@@ -1138,10 +1142,12 @@ def chat_event_stream(
         )
         return
     state, start_epoch, turn_token, preset = turn
+    if runtime.chat_store is not None:
+        with registry._lock:
+            registry._active_turn_ids[username] = turn_id
     prepared: dict | None = None
     preview_id = None
     db_mode = runtime.chat_store is not None
-    turn_id = getattr(body, "generation_id", None) or str(uuid.uuid4())
     accepted = False
     accepted_history = None
     db_finished = False
@@ -1149,10 +1155,12 @@ def chat_event_stream(
     prev_reasoning = ""
     db_image = None
     turn_image_state = state.image_state
+    checkpoint_at = 0.0
+    checkpoint_size = 0
 
     def save_db_reply(answer, reasoning, status):
         nonlocal db_finished
-        if not accepted or db_finished or not (answer or reasoning):
+        if not accepted or db_finished:
             return None
         data = {"epoch": start_epoch, "turn_id": turn_id,
                 "content": _normalize_final(answer), "reasoning": _normalize_final(reasoning), "status": status}
@@ -1242,7 +1250,7 @@ def chat_event_stream(
         t_first: float | None = None
         for event in chat_service.run_chat_turn(
             message=message,
-            history=state.history,
+            history=[item for item in state.history if not (item.get("role") == "assistant" and not item.get("content"))] if db_mode else state.history,
             usage_state=state.usage_state,
             username=username,
             ip=ip,
@@ -1375,6 +1383,16 @@ def chat_event_stream(
                 t_first = time.monotonic()
 
             if event_type == "stream":
+                if db_mode and accepted and (answer or reasoning):
+                    now = time.monotonic()
+                    size = len(answer) + len(reasoning)
+                    if checkpoint_at == 0 or now - checkpoint_at >= 1.0 or size - checkpoint_size >= 4096:
+                        try:
+                            if runtime.chat_store.checkpoint_turn(username, epoch=start_epoch, turn_id=turn_id, content=answer, reasoning=reasoning):
+                                checkpoint_at, checkpoint_size = now, size
+                        except DatabaseError:
+                            # Keep streaming; the next event or terminal save retries persistence.
+                            pass
                 tokens = get_usage_part(reply.get("usage"), "completion_tokens")
                 if tokens is not None and tokens >= 0 and (last_live_tokens is None or tokens > last_live_tokens):
                     last_live_tokens = tokens
@@ -1402,11 +1420,11 @@ def chat_event_stream(
             t_final = time.monotonic()
             result = event["result"]
             if db_mode:
-                result["save_status"] = save_db_reply(answer, reasoning, "error" if result["error"] else "completed")
-                if result["save_status"] == "saved" and (answer or reasoning):
-                    result["history"] = list(accepted_history) + [{"role": "assistant", "content": _normalize_final(answer), "reasoning_text": _normalize_final(reasoning), "status": "error" if result["error"] else "completed"}]
-                else:
-                    result["history"] = list(accepted_history)
+                final_status = "interrupted" if turn_abort is not None and turn_abort.event.is_set() else ("error" if result["error"] else "completed")
+                result["save_status"] = save_db_reply(answer, reasoning, final_status)
+                result["history"] = list(accepted_history)
+                if result["save_status"] == "saved":
+                    result["history"][-1] = {**result["history"][-1], "content": _normalize_final(answer), "reasoning_text": _normalize_final(reasoning), "status": final_status}
             def finish():
                 persisted = registry.finish_turn(
                     username, state, start_epoch, history=result["history"],
@@ -1444,10 +1462,11 @@ def chat_event_stream(
         # 中止/取消与正常完成共用同一结算入口：已发生的调用保留原 call_id，
         # 明细与可计入的 token（如已报告的摘要）在同一事务提交，未知用量
         # 保留 NULL；正常完成的轮次在核心收尾事务已提交，按 settled 跳过
-        if db_mode and accepted and not db_finished and (prev_answer or prev_reasoning):
+        if db_mode and accepted and not db_finished:
             save_status = save_db_reply(prev_answer, prev_reasoning, "interrupted")
             if save_status == "saved":
-                partial = list(accepted_history) + [{"role": "assistant", "content": _normalize_final(prev_answer), "reasoning_text": _normalize_final(prev_reasoning), "status": "interrupted"}]
+                partial = list(accepted_history)
+                partial[-1] = {**partial[-1], "content": _normalize_final(prev_answer), "reasoning_text": _normalize_final(prev_reasoning), "status": "interrupted"}
                 registry.finish_turn(username, state, start_epoch, history=partial,
                                      usage_state=state.usage_state, stage_state=state.stage_state)
         _settle_unsettled_calls(runtime, call_recorder)
@@ -1730,11 +1749,6 @@ class BackgroundGenerations:
                 with item["condition"]:
                     if item["invalid"]:
                         break
-                    if item["size"] + len(event) > 16_000_000:
-                        item["abort"].abort()
-                        item["events"].append(_sse("rejected", {"status": "limit", "message": "回答过长，已停止生成。"}))
-                        terminal = True
-                        break
                     item["events"].append(event)
                     item["size"] += len(event)
                     terminal = event.startswith("event: done\n") or event.startswith("event: rejected\n")
@@ -1943,8 +1957,15 @@ def create_api_app(
             except DatabaseError:
                 raise HTTPException(status_code=503, detail="会话读取失败，请稍后重试") from None
             generation = app.state.generations.current(username)
+            with app.state.registry._lock:
+                active_turn_id = app.state.registry._active_turn_ids.get(username)
+            history_items = [
+                {**item, "status": "interrupted"}
+                if runtime.chat_store is not None and item.get("role") == "assistant" and item.get("status") == "running" and item.get("turn_id") != active_turn_id
+                else item for item in state.history
+            ]
             result = {
-                "history": list(state.history),
+                "history": history_items,
                 "notice": state.load_error or "",
                 "preset": state.preset.public_settings() if state.preset else None,
             }
@@ -1972,6 +1993,38 @@ def create_api_app(
         if not ok:
             return {"ok": False, "message": "⚠️ 清空未成功，请稍后重试。"}
         return {"ok": True, "message": "🗑️ 已开启新对话。"}
+
+    def display_turn(username: str, turn: dict) -> dict:
+        if turn["status"] != "running":
+            return turn
+        with app.state.registry._lock:
+            active = app.state.registry._active_turn_ids.get(username) == turn["turn_id"]
+        if active:
+            return turn
+        # A failed terminal write can leave a running row. Report a stopped
+        # partial without changing its DB status so explicit retry-save remains valid.
+        shown = dict(turn)
+        shown["status"] = "interrupted"
+        shown["messages"] = [
+            {**item, "status": "interrupted"} if item.get("role") == "assistant" else item
+            for item in turn["messages"]
+        ]
+        with app.state.failed_replies.lock:
+            app.state.failed_replies.prune()
+            shown["retry_save_available"] = (username, turn["turn_id"]) in app.state.failed_replies.items
+        return shown
+
+    @app.get("/api/chat/turn/{turn_id}")
+    def get_turn(turn_id: str, username: str = Depends(_current_user)):
+        if runtime.chat_store is None:
+            raise HTTPException(status_code=404, detail="生成记录不存在")
+        try:
+            turn = runtime.chat_store.turn(username, turn_id)
+        except DatabaseError:
+            raise HTTPException(status_code=503, detail="生成记录读取失败，请稍后重试") from None
+        if turn is None:
+            raise HTTPException(status_code=404, detail="生成记录不存在")
+        return display_turn(username, turn)
 
     @app.post("/api/chat/retry-save", dependencies=[Depends(_same_origin)])
     def retry_save(body: dict, username: str = Depends(_current_user)):
@@ -2115,7 +2168,50 @@ def create_api_app(
         username: str = Depends(_current_user),
     ):
         if body.action in ("attach", "stop"):
-            return app.state.generations.operation(username, body.generation_id, body.action)
+            try:
+                return app.state.generations.operation(username, body.generation_id, body.action)
+            except HTTPException as exc:
+                if exc.status_code != 404 or body.action != "attach" or runtime.chat_store is None:
+                    raise
+                try:
+                    recovered = runtime.chat_store.turn(username, body.generation_id)
+                except DatabaseError:
+                    raise HTTPException(status_code=503, detail="生成记录读取失败，请稍后重试") from None
+                if recovered is None:
+                    raise HTTPException(status_code=404, detail="生成记录不存在")
+                recovered = display_turn(username, recovered)
+                if recovered["status"] == "running":
+                    # A live synchronous producer cannot be replayed through the
+                    # background registry; the caller can poll the durable turn.
+                    raise HTTPException(status_code=404, detail="生成仍在进行，请查询轮次状态")
+                user_message = recovered["messages"][0]
+                assistant_message = recovered["messages"][-1] if len(recovered["messages"]) > 1 else {}
+                def recovered_events():
+                    start = {"message": user_message["content"], "turn_id": body.generation_id}
+                    if recovered.get("preview_id"):
+                        start["preview_id"] = recovered["preview_id"]
+                    yield _sse("start", start)
+                    answer = assistant_message.get("content", "")
+                    reasoning = assistant_message.get("reasoning_text", "")
+                    if answer or reasoning:
+                        yield _sse("delta", {"answer": answer, "reasoning": reasoning})
+                    retry_available = False
+                    if recovered.get("retry_save_available"):
+                        with app.state.failed_replies.lock:
+                            app.state.failed_replies.prune()
+                            retry_available = (username, body.generation_id) in app.state.failed_replies.items
+                    yield _sse("done", {"answer": answer, "reasoning_text": reasoning,
+                        "turn_id": body.generation_id, "generation_status": recovered["status"],
+                        "error": "生成中断，请继续生成。" if recovered["status"] == "interrupted" else "",
+                        "truncated": False, "empty_reply": not answer,
+                        "save_status": "failed" if retry_available else "saved",
+                        "save_note": SAVE_FAILED_MSG if retry_available else "",
+                        "turn_total": None, "usage_note": "", "cumulative_usage": "", "daily_status": None,
+                        "daily_note": "", "daily_used": None, "global_used": None, "daily_limit": runtime.daily_limit,
+                        "global_daily_limit": runtime.global_daily_limit, "image_status": "",
+                        "image_kept": bool(recovered.get("active_preview_id"))})
+                return ClosingStreamingResponse(recovered_events(), media_type="text/event-stream",
+                    headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
         if body.action != "create":
             raise HTTPException(status_code=400, detail="不支持的操作")
         if body.generation_id is not None and (not body.generation_id or len(body.generation_id) > 100 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in body.generation_id)):

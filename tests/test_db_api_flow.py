@@ -455,13 +455,18 @@ def test_failed_answer_save_can_retry_without_calling_model(db_env, monkeypatch)
             patch.setattr(store, "finish_turn", fail_reply)
             result = dict(_read_sse(env, client, {"message": "1+1=?"}))["done"]
         assert result["save_status"] == "failed"
-        assert [m["role"] for m in client.get(f"{env.base}/api/history").json()["history"]] == ["user"]
+        stored = client.get(f"{env.base}/api/history").json()["history"]
+        assert [m["role"] for m in stored] == ["user", "assistant"]
+        assert stored[-1]["status"] != "completed"
         retry = f"{env.base}/api/chat/retry-save"
         body = {"turn_id": result["turn_id"]}
         assert other.post(retry, json=body).status_code == 404
         assert client.post(retry, json=body).json() == {"ok": True}
         assert client.post(retry, json=body).json() == {"ok": True}
-        assert [m["role"] for m in client.get(f"{env.base}/api/history").json()["history"]] == ["user", "assistant"]
+        restored = client.get(f"{env.base}/api/history").json()["history"]
+        assert [m["role"] for m in restored] == ["user", "assistant"]
+        assert restored[-1]["status"] == "completed"
+        assert restored[-1]["content"] == result["answer"]
         assert len(env.upstream.requests()) == 1
         assert env.store.get_questions(TODAY) == 1
 

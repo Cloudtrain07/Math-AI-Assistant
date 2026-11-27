@@ -4,6 +4,7 @@ import {
   continueChat,
   fetchAdminStats,
   fetchHistory,
+  fetchTurn,
   retrySave,
   streamChat,
   uploadImage,
@@ -11,6 +12,19 @@ import {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+})
+
+describe('fetchTurn', () => {
+  it('按原轮次读取保存的正文与思考，不发起模型生成', async () => {
+    const saved = { turn_id: 'original', status: 'interrupted', history_length: 0, messages: [
+      { role: 'user', content: '题目', turn_id: 'original' },
+      { role: 'assistant', content: '', reasoning_text: '思考前缀', turn_id: 'original', status: 'interrupted' },
+    ] }
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(saved), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await expect(fetchTurn('original')).resolves.toEqual(saved)
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/api/chat/turn/original')
+  })
 })
 
 describe('retrySave', () => {

@@ -19,7 +19,10 @@ def test_persist_clear_and_account_isolation(db_database):
         image={"id": image_id, "mime_type": "image/png", "data": b"\x89PNG\x00\xff"},
     )
     accepted = store.accept_turn("user1", **args)
-    assert accepted["history"] == [{"role": "user", "content": "问题"}]
+    assert [
+        (message["role"], message["turn_id"], message["status"], message["content"])
+        for message in accepted["history"]
+    ] == [("user", turn, "accepted", "问题"), ("assistant", turn, "running", "")]
     assert accepted["image_previews"] == [{"index": 0, "id": image_id}]
     assert store.accept_turn("user1", **args) == accepted
     assert db_database.query_one("SELECT COUNT(*) AS n FROM question_events")["n"] == 1
@@ -30,6 +33,9 @@ def test_persist_clear_and_account_isolation(db_database):
         "user1", epoch=start["epoch"], turn_id=turn, content="答案", reasoning="思考"
     )
     assert store.finish_turn(
+        "user1", epoch=start["epoch"], turn_id=turn, content="答案", reasoning="思考"
+    )
+    assert not store.finish_turn(
         "user1", epoch=start["epoch"], turn_id=turn, content="重复"
     )
     assert store.snapshot("user1")["history"][-1]["content"] == "答案"
@@ -43,6 +49,7 @@ def test_persist_clear_and_account_isolation(db_database):
         "user1", epoch=start["epoch"], turn_id=turn, content="迟到"
     )
     assert store.accept_turn("user1", **args) is None
+    assert not store.checkpoint_turn("user1", epoch=start["epoch"], turn_id=turn, content="迟到")
 
 
 def test_inherited_image_is_immutable_and_remove_detaches(db_database):
@@ -62,7 +69,7 @@ def test_inherited_image_is_immutable_and_remove_detaches(db_database):
     store.remove_image("user1")
     store.accept_turn("user1", turn_id=str(uuid.uuid4()), content="三", **common)
     assert store.snapshot("user1")["image_previews"] == [{"index": 0, "id": image_id}]
-    rows = db_database.query_all("SELECT image_source FROM chat_messages ORDER BY id")
+    rows = db_database.query_all("SELECT image_source FROM chat_messages WHERE role='user' ORDER BY id")
     assert [r["image_source"] for r in rows] == ["uploaded", "inherited", None]
 
 

@@ -166,6 +166,7 @@ def _make_db_fake_handler(state: _DBFakeState, plan: dict):
     - fail_stream_times / fail_stream_status：前 N 次流式请求直接返回该
       状态码（真实 OpenAI SDK 会对其重试，触发"上游真的发出第二次请求"）；
     - summary_content：非流式响应文本（摘要）。
+    - stream_gates：按（第几次流式请求，第几个片段）控制假上游暂停位置。
     """
 
     class Handler(BaseHTTPRequestHandler):
@@ -190,6 +191,7 @@ def _make_db_fake_handler(state: _DBFakeState, plan: dict):
                         "at": time.monotonic(),
                     }
                 )
+                stream_index = sum(1 for r in state.requests if r["stream"])
 
             if not is_stream:
                 usage = plan.get("summary_usage") or {
@@ -225,8 +227,6 @@ def _make_db_fake_handler(state: _DBFakeState, plan: dict):
 
             fail_times = int(plan.get("fail_stream_times") or 0)
             if fail_times:
-                with state.lock:
-                    stream_index = sum(1 for r in state.requests if r["stream"])
                 if stream_index <= fail_times:
                     status = int(plan.get("fail_stream_status") or 500)
                     error = json.dumps(
@@ -245,7 +245,7 @@ def _make_db_fake_handler(state: _DBFakeState, plan: dict):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Connection", "close")
             self.end_headers()
-            for text, delay in plan.get("pieces") or []:
+            for piece_index, (text, delay) in enumerate(plan.get("pieces") or [], 1):
                 if delay:
                     time.sleep(delay)
                 chunk = {
@@ -258,6 +258,9 @@ def _make_db_fake_handler(state: _DBFakeState, plan: dict):
                     ],
                 }
                 self._write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n")
+                gate = plan.get("stream_gates", {}).get((stream_index, piece_index))
+                if gate is not None and not gate.wait(timeout=30):
+                    return
             finish = {
                 "id": "c1",
                 "object": "chat.completion.chunk",
@@ -280,6 +283,9 @@ def _make_db_fake_handler(state: _DBFakeState, plan: dict):
                 "usage": usage,
             }
             self._write(f"data: {json.dumps(usage_chunk, ensure_ascii=False)}\n\n")
+            usage_gate = plan.get("stream_gates", {}).get((stream_index, "usage"))
+            if usage_gate is not None and not usage_gate.wait(timeout=30):
+                return
             self._write("data: [DONE]\n\n")
 
         def _write(self, data: str) -> None:

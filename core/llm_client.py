@@ -297,6 +297,10 @@ class LLMClient:
                 )
             )
 
+        def _on_response_received(_response) -> None:
+            if call_records:
+                call_records[-1].mark_confirmed()
+
         sent = [0]
         if call_recorder is None:
             stream_http = httpx.Client(
@@ -315,7 +319,7 @@ class LLMClient:
                     write=60.0,
                     pool=30.0,
                 ),
-                event_hooks={"request": [_on_request_sent]},
+                event_hooks={"request": [_on_request_sent], "response": [_on_response_received]},
             )
         stream_sdk = OpenAI(
             api_key=self._api_key,
@@ -340,6 +344,9 @@ class LLMClient:
                 for chunk in stream:
                     if stop.is_set() or (abort is not None and abort.event.is_set()):
                         break
+                    observed_usage = getattr(chunk, "usage", None)
+                    if observed_usage is not None and call_records:
+                        call_records[-1].set_usage(observed_usage)
                     events.put(("chunk", chunk))
                 events.put(("end", None))
             except BaseException as exc:  # 线程内异常一律转交消费端，不让其悬挂
@@ -434,10 +441,13 @@ class LLMClient:
                 for record in call_records[:-1]:
                     if record.status == "in_flight":
                         record.status = STATUS_FAILED
+                        record.persist()
                 final_record = call_records[-1]
                 final_record.status = outcome
                 if last_usage is not None:
                     final_record.set_usage(last_usage)
+                else:
+                    final_record.persist()
             # 停止/断连/总超时统一在此取消上游：置停止位 → 关流（工作线程中
             # 被阻塞的读随即抛错）→ 关请求级连接池（取消在建流与重试阶段的
             # 在途请求，未发出的重试因连接池已关闭立即失败）→ 限时 join。
@@ -536,6 +546,7 @@ class LLMClient:
         finally:
             if record is not None:
                 record.status = outcome
+                record.persist()
 
     def _complete_with_budget(
         self,
@@ -568,7 +579,12 @@ class LLMClient:
         create_kwargs[capability["output_limit_param"]] = max_tokens
 
         async def _run():
+            async def _on_summary_response(_response):
+                if record is not None:
+                    record.mark_confirmed()
+
             async with httpx.AsyncClient(
+                event_hooks={"response": [_on_summary_response]},
                 timeout=httpx.Timeout(
                     connect=budget,
                     read=budget,
