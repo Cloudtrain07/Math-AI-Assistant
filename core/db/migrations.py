@@ -223,12 +223,248 @@ _MIGRATION_3_STATEMENTS = [
     """,
 ]
 
+# v4 uses separate active pointer to enforce same-conversation image references.
+_MIGRATION_4_STATEMENTS = [
+    """CREATE TABLE IF NOT EXISTS chat_conversations (
+      id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+      username VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+      epoch CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+      slot VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+      preset LONGTEXT NOT NULL, stage_state LONGTEXT NOT NULL,
+      UNIQUE KEY uq_chat_username (username, slot),
+      CONSTRAINT fk_chat_account FOREIGN KEY (username) REFERENCES accounts(username) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+    """CREATE TABLE IF NOT EXISTS chat_images (
+      conversation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+      id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+      mime_type VARCHAR(100) NOT NULL, width INT NULL, height INT NULL, byte_length INT NOT NULL, data MEDIUMBLOB NOT NULL,
+      PRIMARY KEY (conversation_id, id),
+      CONSTRAINT fk_chat_image_conversation FOREIGN KEY (conversation_id) REFERENCES chat_conversations(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+    """CREATE TABLE IF NOT EXISTS chat_active_images (
+      conversation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+      image_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+      CONSTRAINT fk_chat_active_image FOREIGN KEY (conversation_id, image_id) REFERENCES chat_images(conversation_id, id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+    """CREATE TABLE IF NOT EXISTS chat_messages (
+      id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      conversation_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+      turn_id VARCHAR(100) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+      epoch CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+      role VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+      content LONGTEXT NOT NULL, reasoning LONGTEXT NOT NULL, status VARCHAR(20) NOT NULL,
+      image_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL,
+      image_source VARCHAR(16) NULL,
+      UNIQUE KEY uq_chat_turn_role (conversation_id, turn_id, role),
+      CONSTRAINT fk_chat_message_conversation FOREIGN KEY (conversation_id) REFERENCES chat_conversations(id) ON DELETE CASCADE,
+      CONSTRAINT fk_chat_message_image FOREIGN KEY (conversation_id, image_id) REFERENCES chat_images(conversation_id, id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+]
+
+
+def _run_migration_4(db) -> None:
+    # CREATE IF NOT EXISTS resumes interrupted DDL; validate pre-existing objects
+    # before recording success, including types, engines, unique and foreign keys.
+    for sql in _MIGRATION_4_STATEMENTS:
+        db.execute(sql)
+    expected = {
+        "chat_conversations": (
+            {"id", "username", "slot", "epoch", "preset", "stage_state"},
+            {"PRIMARY", "uq_chat_username"},
+            {"fk_chat_account"},
+        ),
+        "chat_images": (
+            {
+                "conversation_id",
+                "id",
+                "mime_type",
+                "width",
+                "height",
+                "byte_length",
+                "data",
+            },
+            {"PRIMARY"},
+            {"fk_chat_image_conversation"},
+        ),
+        "chat_active_images": (
+            {"conversation_id", "image_id"},
+            {"PRIMARY"},
+            {"fk_chat_active_image"},
+        ),
+        "chat_messages": (
+            {
+                "id",
+                "conversation_id",
+                "turn_id",
+                "epoch",
+                "role",
+                "content",
+                "reasoning",
+                "status",
+                "image_id",
+                "image_source",
+            },
+            {"PRIMARY", "uq_chat_turn_role"},
+            {"fk_chat_message_conversation", "fk_chat_message_image"},
+        ),
+    }
+    for table, (columns, indexes, fks) in expected.items():
+        meta = db.query_one(
+            "SELECT ENGINE FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name=%s",
+            (table,),
+        )
+        actual_columns = db.query_all(
+            (
+                "SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.columns WHERE "
+                "table_schema=DATABASE() AND table_name=%s"
+            ),
+            (table,),
+        )
+        actual_indexes = db.query_all(
+            (
+                "SELECT DISTINCT INDEX_NAME FROM information_schema.statistics WHERE "
+                "table_schema=DATABASE() AND table_name=%s AND NON_UNIQUE=0"
+            ),
+            (table,),
+        )
+        actual_fks = db.query_all(
+            (
+                "SELECT CONSTRAINT_NAME FROM information_schema.table_constraints WHERE "
+                "constraint_schema=DATABASE() AND table_name=%s AND constraint_type='FOREIGN "
+                "KEY'"
+            ),
+            (table,),
+        )
+        if (
+            not meta
+            or meta["ENGINE"].lower() != "innodb"
+            or {r["COLUMN_NAME"] for r in actual_columns} != columns
+            or not indexes <= {r["INDEX_NAME"] for r in actual_indexes}
+            or {r["CONSTRAINT_NAME"] for r in actual_fks} != fks
+            or (
+                table == "chat_images"
+                and next(
+                    r["DATA_TYPE"] for r in actual_columns if r["COLUMN_NAME"] == "data"
+                ).lower()
+                != "mediumblob"
+            )
+        ):
+            raise SchemaVersionError(f"迁移 4 表结构不一致：{table}，请先人工核对")
+    column_specs = {
+        "chat_conversations": {
+            "id": ("char(36)", "NO", "ascii_bin"),
+            "username": ("varchar(32)", "NO", "utf8mb4_bin"),
+            "slot": ("varchar(32)", "NO", "ascii_bin"),
+            "epoch": ("char(36)", "NO", "ascii_bin"),
+            "preset": ("longtext", "NO", "utf8mb4_unicode_ci"),
+            "stage_state": ("longtext", "NO", "utf8mb4_unicode_ci"),
+        },
+        "chat_images": {
+            "conversation_id": ("char(36)", "NO", "ascii_bin"),
+            "id": ("char(36)", "NO", "ascii_bin"),
+            "mime_type": ("varchar(100)", "NO", "utf8mb4_unicode_ci"),
+            "width": ("int", "YES", None),
+            "height": ("int", "YES", None),
+            "byte_length": ("int", "NO", None),
+            "data": ("mediumblob", "NO", None),
+        },
+        "chat_active_images": {
+            "conversation_id": ("char(36)", "NO", "ascii_bin"),
+            "image_id": ("char(36)", "NO", "ascii_bin"),
+        },
+        "chat_messages": {
+            "id": ("bigint", "NO", None),
+            "conversation_id": ("char(36)", "NO", "ascii_bin"),
+            "turn_id": ("varchar(100)", "NO", "ascii_bin"),
+            "epoch": ("char(36)", "NO", "ascii_bin"),
+            "role": ("varchar(16)", "NO", "ascii_bin"),
+            "content": ("longtext", "NO", "utf8mb4_unicode_ci"),
+            "reasoning": ("longtext", "NO", "utf8mb4_unicode_ci"),
+            "status": ("varchar(20)", "NO", "utf8mb4_unicode_ci"),
+            "image_id": ("char(36)", "YES", "ascii_bin"),
+            "image_source": ("varchar(16)", "YES", "utf8mb4_unicode_ci"),
+        },
+    }
+    for table, specs in column_specs.items():
+        rows = db.query_all(
+            (
+                "SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLLATION_NAME,EXTRA FROM "
+                "information_schema.columns WHERE table_schema=DATABASE() AND table_name=%s"
+            ),
+            (table,),
+        )
+        actual = {
+            r["COLUMN_NAME"]: (
+                r["COLUMN_TYPE"].lower(),
+                r["IS_NULLABLE"],
+                r["COLLATION_NAME"],
+            )
+            for r in rows
+        }
+        if actual != specs or (
+            table == "chat_messages"
+            and next(r["EXTRA"] for r in rows if r["COLUMN_NAME"] == "id").lower()
+            != "auto_increment"
+        ):
+            raise SchemaVersionError(f"迁移 4 列结构不一致：{table}")
+    # Check index and foreign-key column order/targets, not just names.
+    expected_keys = {
+        ("chat_conversations", "PRIMARY"): "id",
+        ("chat_conversations", "uq_chat_username"): "username,slot",
+        ("chat_images", "PRIMARY"): "conversation_id,id",
+        ("chat_active_images", "PRIMARY"): "conversation_id",
+        ("chat_messages", "PRIMARY"): "id",
+        ("chat_messages", "uq_chat_turn_role"): "conversation_id,turn_id,role",
+    }
+    for (table, index), columns in expected_keys.items():
+        rows = db.query_all(
+            (
+                "SELECT COLUMN_NAME FROM information_schema.statistics WHERE "
+                "table_schema=DATABASE() AND table_name=%s AND index_name=%s ORDER BY "
+                "SEQ_IN_INDEX"
+            ),
+            (table, index),
+        )
+        if ",".join(r["COLUMN_NAME"] for r in rows) != columns:
+            raise SchemaVersionError(f"迁移 4 索引结构不一致：{table}.{index}")
+    expected_fks = {
+        "fk_chat_account": [("username", "accounts", "username")],
+        "fk_chat_image_conversation": [("conversation_id", "chat_conversations", "id")],
+        "fk_chat_active_image": [
+            ("conversation_id", "chat_images", "conversation_id"),
+            ("image_id", "chat_images", "id"),
+        ],
+        "fk_chat_message_conversation": [
+            ("conversation_id", "chat_conversations", "id")
+        ],
+        "fk_chat_message_image": [
+            ("conversation_id", "chat_images", "conversation_id"),
+            ("image_id", "chat_images", "id"),
+        ],
+    }
+    for name, expected_fk in expected_fks.items():
+        rows = db.query_all(
+            (
+                "SELECT COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME FROM "
+                "information_schema.key_column_usage WHERE constraint_schema=DATABASE() AND "
+                "constraint_name=%s ORDER BY ORDINAL_POSITION"
+            ),
+            (name,),
+        )
+        if [
+            (r["COLUMN_NAME"], r["REFERENCED_TABLE_NAME"], r["REFERENCED_COLUMN_NAME"])
+            for r in rows
+        ] != expected_fk:
+            raise SchemaVersionError(f"迁移 4 外键结构不一致：{name}")
+
+
 # (版本, 名称, 执行函数, 校验输入)。校验输入是对该迁移全部 SQL 文本的
 # 规范化列表，保证同一迁移在任何环境校验值一致。
 MIGRATIONS: list[tuple[int, str, Callable, list[str]]] = [
     (1, "base_tables", lambda db: _run_statements(db, _MIGRATION_1_STATEMENTS), _MIGRATION_1_STATEMENTS),
     (2, "imported_flags_and_exact_ids", _run_migration_2, [sql for sql, _ in _MIGRATION_2_STEPS]),
     (3, "backfill_imported_flags", lambda db: _run_statements(db, _MIGRATION_3_STATEMENTS), _MIGRATION_3_STATEMENTS),
+    (4, "chat_persistence", _run_migration_4, _MIGRATION_4_STATEMENTS),
 ]
 
 MAX_SCHEMA_VERSION = MIGRATIONS[-1][0]
@@ -314,7 +550,7 @@ def check_schema(db) -> int:
                 f"迁移脚本校验值不一致（版本 {version}），请先人工核对数据库结构"
             )
     current = max(applied)
-    if current != MAX_SCHEMA_VERSION:
+    if current != MAX_SCHEMA_VERSION or set(applied) != {entry[0] for entry in MIGRATIONS}:
         raise SchemaVersionError(
             f"数据库结构版本（{current}）与代码要求（{MAX_SCHEMA_VERSION}）不一致，"
             "请运行：python -m core.db_cli migrate"

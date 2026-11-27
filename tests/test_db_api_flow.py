@@ -9,7 +9,9 @@
 """
 
 import json
+import threading
 import time
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import httpx
@@ -17,6 +19,7 @@ import pytest
 
 from api import create_api_app
 from core.db import accounts_store
+from core.db.errors import DatabaseError
 from core.db.usage_store import DbUsageStore
 from db_support import (
     db_database,
@@ -27,7 +30,7 @@ from db_support import (
     build_db_runtime,
     running_db_api,
     seed_accounts,
-    write_history_file,
+    seed_chat_history,
 )
 
 TODAY = __import__("datetime").date.today().isoformat()
@@ -158,7 +161,7 @@ def test_login_counts_once_and_normal_answer_accounting(db_env):
 def test_summary_plus_answer_counts(db_env):
     """摘要加回答：提问 +1、调用 +2、账号与全局日账各 +500、登录 +0。"""
     env = db_env
-    write_history_file(
+    seed_chat_history(
         env.runtime,
         "user1",
         [
@@ -204,7 +207,7 @@ def test_summary_plus_answer_counts(db_env):
 def test_disconnect_then_attach_same_increment(db_env):
     """真实 HTTP 客户端断开后 attach 原生成：续接后增量相同，上游不重复请求。"""
     env = db_env
-    write_history_file(
+    seed_chat_history(
         env.runtime,
         "user1",
         [
@@ -352,7 +355,7 @@ def test_abort_after_summary_settles_summary_tokens(db_env):
     """摘要已报告 120、流式回答开始后取消：摘要经统一结算入口入账（原
     call_id、明细与日账同事务），取消的回答保留明细、未知用量 NULL。"""
     env = db_env
-    write_history_file(
+    seed_chat_history(
         env.runtime,
         "user1",
         [
@@ -400,26 +403,103 @@ def test_abort_after_summary_settles_summary_tokens(db_env):
 
 
 def test_question_write_failure_rejects_before_model_call(db_env, monkeypatch):
-    """提问事件写失败（严格口径）：调用模型前返回明确 SSE 错误，上游零请求。"""
+    """提问事件写失败时，用户消息、预设和提问事件一并回滚。"""
     env = db_env
+    real_transaction = env.db.transaction
 
-    def _boom(date, account):
-        raise RuntimeError("模拟提问事件写失败")
+    @contextmanager
+    def failed_question_transaction():
+        with real_transaction() as cursor:
+            execute = cursor.execute
 
-    monkeypatch.setattr(env.store, "add_question", _boom)
+            def fail_question(sql, params=None):
+                if "INSERT INTO question_events" in sql:
+                    raise DatabaseError("模拟提问事件写失败")
+                return execute(sql, params)
+
+            cursor.execute = fail_question
+            yield cursor
+
     client = _login(env)
-    events = _read_sse(env, client, {"message": "1+1=?", "mode": "解答模式"})
+    payload = {"message": "1+1=?", "mode": "解答模式"}
+    with monkeypatch.context() as patch:
+        patch.setattr(env.db, "transaction", failed_question_transaction)
+        events = _read_sse(env, client, payload)
     kinds = [name for name, _ in events]
     assert kinds == ["rejected"]
-    rejected = dict(events)["rejected"]
-    assert rejected["status"] == "question_record_failed"
-    assert "提问记录" in rejected["message"]
     # 上游零请求、无明细、无提问记录、无日账
     assert env.upstream.requests() == []
     assert env.store.count_calls(TODAY) == 0
     assert env.store.get_questions(TODAY) == 0
     assert env.store.get_total(TODAY) == 0
+    failed_history = client.get(f"{env.base}/api/history").json()
+    assert failed_history["history"] == []
+    assert failed_history["preset"] is None
+    assert dict(_read_sse(env, client, payload))["done"]["save_status"] == "saved"
+    assert env.store.get_questions(TODAY) == 1
+    assert len(env.upstream.requests()) == 1
+    assert [m["role"] for m in client.get(f"{env.base}/api/history").json()["history"]] == ["user", "assistant"]
     client.close()
+
+
+def test_failed_answer_save_can_retry_without_calling_model(db_env, monkeypatch):
+    env = db_env
+    store = env.runtime.chat_store
+
+    def fail_reply(*args, **kwargs):
+        raise DatabaseError("模拟回答保存失败")
+
+    with closing(_login(env)) as client, httpx.Client(timeout=15) as other:
+        assert other.post(f"{env.base}/api/login", json={"username": "user2", "password": "db-pw-2"}).status_code == 200
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "finish_turn", fail_reply)
+            result = dict(_read_sse(env, client, {"message": "1+1=?"}))["done"]
+        assert result["save_status"] == "failed"
+        assert [m["role"] for m in client.get(f"{env.base}/api/history").json()["history"]] == ["user"]
+        retry = f"{env.base}/api/chat/retry-save"
+        body = {"turn_id": result["turn_id"]}
+        assert other.post(retry, json=body).status_code == 404
+        assert client.post(retry, json=body).json() == {"ok": True}
+        assert client.post(retry, json=body).json() == {"ok": True}
+        assert [m["role"] for m in client.get(f"{env.base}/api/history").json()["history"]] == ["user", "assistant"]
+        assert len(env.upstream.requests()) == 1
+        assert env.store.get_questions(TODAY) == 1
+
+
+def test_clear_fences_background_reply_already_at_the_save_boundary(db_env, monkeypatch):
+    env = db_env
+    store = env.runtime.chat_store
+    real_finish = store.finish_turn
+    at_boundary = threading.Event()
+    release = threading.Event()
+    rejected = threading.Event()
+
+    def delayed_finish(*args, **kwargs):
+        at_boundary.set()
+        assert release.wait(10)
+        result = real_finish(*args, **kwargs)
+        if not result:
+            rejected.set()
+        return result
+
+    monkeypatch.setattr(store, "finish_turn", delayed_finish)
+    with closing(_login(env)) as client:
+        head = _read_sse_head(env, client, {
+            "message": "过期的题目", "background": True, "generation_id": "clear-fence",
+        }, n_events=1)
+        assert head[0][0] == "start"
+        try:
+            assert at_boundary.wait(10)
+            assert client.post(f"{env.base}/api/clear").json()["ok"]
+        finally:
+            release.set()
+        assert rejected.wait(10)
+        history = client.get(f"{env.base}/api/history").json()
+        assert history["history"] == []
+        assert history["preset"] is None
+        assert not history.get("generation")
+        assert store.snapshot("user1")["history"] == []
+        assert env.store.get_questions(TODAY) == 1
 
 
 def test_profile_updates_reflect_immediately(db_env):

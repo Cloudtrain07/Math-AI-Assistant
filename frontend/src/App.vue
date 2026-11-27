@@ -6,6 +6,7 @@ import ImageEditorDialog from './components/ImageEditorDialog.vue'
 import AdminPanel from './components/AdminPanel.vue'
 import {
   TurnHttpError,
+  RetrySaveError,
   attachGeneration,
   stopGeneration,
   clearConversation,
@@ -16,6 +17,7 @@ import {
   login as apiLogin,
   logout as apiLogout,
   removeImage as apiRemoveImage,
+  retrySave,
   streamChat,
   uploadImage,
   type SettingsInfo,
@@ -52,6 +54,9 @@ interface ChatEntry {
   imageUrl?: string
   copied?: boolean
   speedSummary?: string
+  retrySaveTurnId?: string
+  retryingSave?: boolean
+  retrySaveMessage?: string
 }
 
 /** 待发送图片：始终保留原始文件，重新编辑从原图+参数恢复 */
@@ -897,8 +902,10 @@ async function runTurn(
           }
           showBubbles(
             kind === 'chat' ? (text || payload.message) : payload.message,
-            imageId ? createSentImageUrl() : (payload.preview_id ? previewUrl(payload.preview_id) : undefined),
+            payload.preview_id ? previewUrl(payload.preview_id) : (imageId ? createSentImageUrl() : undefined),
           )
+          // start 表示服务端已经接受本轮；拒绝或上传失败时仍保留未发送状态。
+          if (kind === 'chat' && imageId && pendingImage.value) pendingImage.value.sent = true
         } else {
           assistant.content = ''
           assistant.reasoning = ''
@@ -960,6 +967,7 @@ async function runTurn(
       assistant.content = d.answer
       assistant.reasoning = d.reasoning_text
       assistant.done = true
+      if (d.save_status === 'failed' && d.turn_id) assistant.retrySaveTurnId = d.turn_id
       assistant.speedSummary = (d.error ? '未完成 · ' : '') + (formatAvgSpeed(d) || (d.completion_tokens != null ? `输出${d.tok_s_estimated ? '约 ' : ' '}${d.completion_tokens} tokens` : ''))
       // done ≠ 全部成功：状态种类由结构化字段判定（模型错误/空回答/截断/保存失败/stale/用量失败）
       setStatus([composeNotice(d), previewUnavailable ? '图片预览未能保留，刷新后无法恢复这张图片。' : ''].filter(Boolean).join('\n'), previewUnavailable && classifyDone(d) === 'success' ? 'warn' : classifyDone(d))
@@ -998,6 +1006,28 @@ async function runTurn(
   }
   if (reconcileHistory && me.value) {
     await restoreHistory(false)
+  }
+}
+
+async function retryMessageSave(msg: ChatEntry) {
+  if (!msg.retrySaveTurnId || msg.retryingSave) return
+  const epoch = restoreEpoch
+  const turnId = msg.retrySaveTurnId
+  msg.retryingSave = true
+  msg.retrySaveMessage = ''
+  try {
+    await retrySave(turnId)
+    if (epoch !== restoreEpoch || !messages.value.includes(msg)) return
+    msg.retrySaveTurnId = undefined
+    msg.retrySaveMessage = '已保存到聊天记录。'
+  } catch (err) {
+    if (epoch !== restoreEpoch || !messages.value.includes(msg)) return
+    if (err instanceof RetrySaveError && (err.status === 404 || err.status === 409)) {
+      msg.retrySaveTurnId = undefined
+    }
+    msg.retrySaveMessage = err instanceof Error ? err.message : '保存失败，请稍后重试。'
+  } finally {
+    msg.retryingSave = false
   }
 }
 
@@ -1245,7 +1275,9 @@ async function onClearClick() {
               {{ msg.copied ? '已复制' : '复制' }}
             </button>
             <div class="bubble">
-              <img v-if="msg.imageUrl" :src="msg.imageUrl" class="sent-image" alt="发送的题目图片" />
+              <a v-if="msg.imageUrl" :href="msg.imageUrl" target="_blank" rel="noopener" aria-label="打开题目图片">
+                <img :src="msg.imageUrl" class="sent-image" alt="发送的题目图片" />
+              </a>
               <span>{{ msg.content }}</span>
             </div>
           </div>
@@ -1286,6 +1318,13 @@ async function onClearClick() {
               <p v-if="stopError" class="turn-error" role="alert">{{ stopError }}</p>
             </div>
             <div v-if="msg.speedSummary" class="gen-speed">{{ msg.speedSummary }}</div>
+            <div v-if="msg.retrySaveTurnId || msg.retrySaveMessage" class="msg-actions" role="status">
+              <span>{{ msg.retrySaveMessage || '回答未保存到聊天记录。' }}</span>
+              <button v-if="msg.retrySaveTurnId" class="chip" type="button"
+                :disabled="msg.retryingSave" @click="retryMessageSave(msg)">
+                {{ msg.retryingSave ? '正在保存…' : '重试保存' }}
+              </button>
+            </div>
             <div v-if="msg.content || (mobile && !sending && i === messages.length - 1)" class="msg-actions">
               <button v-if="msg.content" class="chip copy-chip" type="button" @click="onCopy(msg, msg.content)">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 7V4h9v9h-3M4 7h9v9H4z" /></svg>

@@ -55,6 +55,7 @@ class AppRuntime:
     # 数据库模式（MAA_DB_* 已配置）时为 core.db.connection.Database，否则 None：
     # 账号与登录会话走 MySQL，聊天历史与日志仍在本阶段沿用文件存储
     database: object | None = None
+    chat_store: object | None = None
 
 
 # 正常启动默认要求 MySQL：完全未配置 MAA_DB_* 或配置缺项都报脱敏错误，
@@ -181,6 +182,11 @@ def build_runtime(
             ),
         )
 
+    chat_store = None
+    if database is not None:
+        from core.db.chat_store import DbChatStore
+        chat_store = DbChatStore(database)
+
     return AppRuntime(
         data_dir=data_dir,
         accounts_path=accounts_path,
@@ -203,4 +209,5 @@ def build_runtime(
         ),
         max_message_len=settings.max_message_len if settings else 2000,
         database=database,
+        chat_store=chat_store,
     )

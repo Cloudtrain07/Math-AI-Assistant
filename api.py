@@ -116,6 +116,7 @@ import socket
 import threading
 import time
 import urllib.parse
+import uuid
 import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -425,6 +426,8 @@ class ChatState:
     preset: ConversationPreset | None = None
     load_error: str | None = None
     epoch: int = 0
+    active_image_id: str | None = None
+    image_previews: list = field(default_factory=list)
     image_state: dict = field(
         default_factory=lambda: {"path": None, "fresh": False}
     )
@@ -445,6 +448,16 @@ class ChatRegistry:
     def _build_state(self, runtime: AppRuntime, username: str) -> ChatState:
         load_error = None
         preset = None
+        if runtime.chat_store is not None:
+            snap = runtime.chat_store.snapshot(username)
+            preset_data = snap.get("preset")
+            return ChatState(
+                history=snap["history"], usage_state=new_usage_state(),
+                stage_state=snap.get("stage_state") or dialogue_state.new_stage_state(),
+                preset=ConversationPreset(**preset_data) if preset_data else None,
+                epoch=snap["epoch"], active_image_id=snap.get("active_image_id"),
+                image_previews=snap.get("image_previews", []),
+            )
         try:
             history, preset = runtime.history_store.load_conversation(username)
         except HistoryReadError as exc:
@@ -477,13 +490,21 @@ class ChatRegistry:
         with self._lock:
             if username in self._busy:
                 return None
-            self._busy.add(username)
             state = self._states.get(username)
             if state is None:
                 state = self._build_state(runtime, username)
                 self._states[username] = state
+            elif runtime.chat_store is not None:
+                snap = runtime.chat_store.snapshot(username)
+                state.history = snap["history"]
+                state.preset = ConversationPreset(**snap["preset"]) if snap.get("preset") else None
+                state.stage_state = snap.get("stage_state") or dialogue_state.new_stage_state()
+                state.epoch = snap["epoch"]
+                state.active_image_id = snap.get("active_image_id")
+                state.image_previews = snap.get("image_previews", [])
             epoch = state.epoch
-            turn_token = runtime.history_store.start_turn(username)
+            turn_token = epoch if runtime.chat_store is not None else runtime.history_store.start_turn(username)
+            self._busy.add(username)
             return state, epoch, turn_token, state.preset
 
     def accept_preset(
@@ -500,6 +521,19 @@ class ChatRegistry:
                 state.preset = preset
             return True
 
+    def accept_db_turn(self, runtime, username, state, epoch, **kwargs):
+        with self._lock:
+            if self._states.get(username) is not state or state.epoch != epoch:
+                return None
+            snap = runtime.chat_store.accept_turn(username, epoch=epoch, **kwargs)
+            if snap is not None:
+                state.history = snap["history"]
+                state.stage_state = snap.get("stage_state") or dialogue_state.new_stage_state()
+                state.preset = ConversationPreset(**snap["preset"]) if snap.get("preset") else None
+                state.active_image_id = snap.get("active_image_id")
+                state.image_previews = snap.get("image_previews", [])
+            return snap
+
     def clear_account(self, runtime: AppRuntime, username: str) -> bool:
         """一致顺序的清空：先磁盘（推进保存计数），后内存（递增 epoch）。
 
@@ -511,7 +545,7 @@ class ChatRegistry:
         """
         with self._lock:
             try:
-                runtime.history_store.clear(username)
+                cleared = runtime.chat_store.clear(username) if runtime.chat_store is not None else runtime.history_store.clear(username)
             except Exception:
                 return False
             runtime.history_compressor.reset(username)
@@ -522,7 +556,9 @@ class ChatRegistry:
                 state.usage_state = new_usage_state()
                 state.stage_state = dialogue_state.new_stage_state()
                 state.load_error = None
-                state.epoch += 1
+                state.epoch = cleared["epoch"] if runtime.chat_store is not None else state.epoch + 1
+                state.active_image_id = None
+                state.image_previews = []
                 state.image_state = {"path": None, "fresh": False}
             if self._image_store is not None:
                 if username in self._busy:
@@ -593,7 +629,7 @@ class ChatRegistry:
                 self._image_store.delete(username, old_path)
             return True
 
-    def clear_image(self, username: str) -> bool:
+    def clear_image(self, username: str, runtime: AppRuntime | None = None) -> bool:
         """用户显式移除图片：状态变更与文件释放在同一锁边界内完成。
 
         持锁删除保证不会出现在"清状态后、删文件前"的窗口里被新一轮
@@ -603,6 +639,10 @@ class ChatRegistry:
             if username in self._busy:
                 return False
             state = self._states.get(username)
+            if runtime is not None and runtime.chat_store is not None:
+                snap = runtime.chat_store.remove_image(username)
+                if state is not None:
+                    state.active_image_id = snap.get("active_image_id")
             if state is not None:
                 state.image_state = {"path": None, "fresh": False}
             if self._image_store is not None:
@@ -1051,6 +1091,7 @@ def chat_event_stream(
     start_lock=None,
     preview_store=None,
     call_recorder: TurnCallRecorder | None = None,
+    failed_replies=None,
 ):
     """核心 run_chat_turn 事件 → SSE 文本流（同步生成器，Starlette 线程池执行）。
 
@@ -1076,13 +1117,17 @@ def chat_event_stream(
         call_recorder = TurnCallRecorder(
             username=username, event_date=datetime.date.today().isoformat()
         )
-    if start_lock is None:
-        turn = registry.begin_turn(runtime, username)
-    else:
-        with start_lock:
-            if turn_abort is not None and turn_abort.event.is_set():
-                return
+    try:
+        if start_lock is None:
             turn = registry.begin_turn(runtime, username)
+        else:
+            with start_lock:
+                if turn_abort is not None and turn_abort.event.is_set():
+                    return
+                turn = registry.begin_turn(runtime, username)
+    except DatabaseError:
+        yield _sse("rejected", {"status": "history_read_failed", "message": "⚠️ 会话读取失败，请稍后重试。"})
+        return
     if turn is None:
         yield _sse(
             "rejected",
@@ -1095,11 +1140,36 @@ def chat_event_stream(
     state, start_epoch, turn_token, preset = turn
     prepared: dict | None = None
     preview_id = None
+    db_mode = runtime.chat_store is not None
+    turn_id = getattr(body, "generation_id", None) or str(uuid.uuid4())
+    accepted = False
+    accepted_history = None
+    db_finished = False
+    prev_answer = ""
+    prev_reasoning = ""
+    db_image = None
+    turn_image_state = state.image_state
+
+    def save_db_reply(answer, reasoning, status):
+        nonlocal db_finished
+        if not accepted or db_finished or not (answer or reasoning):
+            return None
+        data = {"epoch": start_epoch, "turn_id": turn_id,
+                "content": _normalize_final(answer), "reasoning": _normalize_final(reasoning), "status": status}
+        db_finished = True
+        try:
+            saved = runtime.chat_store.finish_turn(username, **data)
+        except DatabaseError:
+            if failed_replies is not None:
+                failed_replies.put(username, turn_id, data)
+            return "failed"
+        db_finished = True
+        return "saved" if saved else "stale"
 
     try:
         if turn_abort is not None and turn_abort.event.is_set():
             return
-        if image_id is not None and not registry.mount_pending_image(
+        if not db_mode and image_id is not None and not registry.mount_pending_image(
             username, state, start_epoch, image_id
         ):
             # 端点的 resolve 只是快速预检；权威校验在此处的锁内完成：
@@ -1114,6 +1184,38 @@ def chat_event_stream(
                 },
             )
             return
+
+        if not db_mode:
+            turn_image_state = state.image_state
+
+        if db_mode:
+            try:
+                if runtime.chat_store.lookup_turn(username, turn_id) is not None:
+                    yield _sse("rejected", {"status": "duplicate_turn", "message": "⚠️ 该请求已受理，请刷新会话。"})
+                    return
+                if image_id is not None:
+                    path = registry._image_store.resolve(username, image_id)
+                    if path is None:
+                        raise ValueError("invalid image")
+                    raw = path.read_bytes()
+                    from PIL import Image
+                    with Image.open(io.BytesIO(raw)) as img:
+                        mime = ImagePreviews.MIME.get(img.format)
+                        width, height = img.size
+                    if not mime:
+                        raise ValueError("invalid image")
+                    db_image = {"id": str(uuid.uuid4()), "mime_type": mime, "data": raw, "width": width, "height": height}
+                    turn_image_state = {"path": db_image["id"], "data": raw, "fresh": True}
+                elif state.active_image_id and not force_continue:
+                    image = runtime.chat_store.get_image(username, state.active_image_id)
+                    if not image:
+                        raise ValueError("missing image")
+                    turn_image_state = {"path": image["id"], "data": image["data"], "fresh": False}
+                else:
+                    turn_image_state = {"path": None, "fresh": False}
+            except (DatabaseError, OSError, ValueError):
+                yield _sse("rejected", {"status": "image_or_history_read_failed", "message": "⚠️ 图片或会话读取失败，请重试。"})
+                return
 
         if force_continue:
             message = chat_service.build_continue_message(state.history, IMAGE_NOTE)
@@ -1149,13 +1251,13 @@ def chat_event_stream(
             mode=mode,
             opening_prompt=preset.system_prompt if preset else None,
             stage_state=state.stage_state,
-            image_state=state.image_state,
+            image_state=turn_image_state,
             thinking=resolved["thinking"],
             model=resolved["model"],
             reasoning_effort=resolved["reasoning_effort"],
             active_client=resolved["client"],
             history_compressor=runtime.history_compressor,
-            history_store=runtime.history_store,
+            history_store=DeferredDbSave() if db_mode else runtime.history_store,
             daily_usage_store=runtime.daily_usage_store,
             event_logger=runtime.event_logger,
             max_message_len=runtime.max_message_len,
@@ -1170,11 +1272,14 @@ def chat_event_stream(
             image_note=IMAGE_NOTE,
             turn_token=turn_token,
             force_continue=force_continue,
+            defer_question=db_mode,
             max_output_tokens=resolved["max_output_tokens"],
             max_wait_seconds=resolved["max_wait_seconds"],
             turn_abort=turn_abort,
             call_recorder=call_recorder,
         ):
+            if db_mode and state.epoch != start_epoch:
+                return
             event_type = event["type"]
             turn = event["turn"]
             prepared = turn
@@ -1195,24 +1300,56 @@ def chat_event_stream(
                 # start 携带本轮消息原文，供前端展示继续生成的指令
                 if preset is None:
                     preset = ConversationPreset(level, mode, turn["opening_prompt"])
-                try:
-                    current = registry.accept_preset(
-                        runtime, username, state, start_epoch, turn_token, preset
-                    )
-                except (HistoryReadError, OSError):
-                    yield _sse("rejected", {
-                        "status": "preset_save_failed",
-                        "message": "⚠️ 会话设置保存失败，请重试或开启新对话。",
-                    })
-                    return
-                if not current:
-                    yield _sse("rejected", {
-                        "status": "conversation_changed",
-                        "message": "⚠️ 对话已变更，请刷新后重试。",
-                    })
+                if db_mode:
+                    try:
+                        snap = registry.accept_db_turn(
+                            runtime, username, state, start_epoch, turn_id=turn_id,
+                            content=turn["history"][-1]["content"],
+                            preset={"level": preset.level, "mode": preset.mode, "system_prompt": preset.system_prompt},
+                            stage_state=turn["stage_state"], image=db_image,
+                            inherit_image=bool(turn["image_data_url"]) and db_image is None,
+                            detach_image=bool(state.active_image_id and not force_continue and not turn["image_state"].get("path")),
+                            event_date=datetime.date.today().isoformat(),
+                        )
+                    except DatabaseError:
+                        # 提交结果不明：仅按该生成 ID 对账；无法确认则禁止上游调用。
+                        try:
+                            found = runtime.chat_store.lookup_turn(username, turn_id)
+                            snap = runtime.chat_store.snapshot(username) if found and found["epoch"] == start_epoch and not found["has_assistant"] else None
+                            if snap is not None:
+                                with registry._lock:
+                                    if state.epoch == start_epoch:
+                                        state.history = snap["history"]
+                                        state.preset = preset
+                                        state.stage_state = snap["stage_state"]
+                                        state.active_image_id = snap["active_image_id"]
+                                        state.image_previews = snap["image_previews"]
+                                    else:
+                                        snap = None
+                        except DatabaseError:
+                            snap = None
+                    if snap is None:
+                        yield _sse("rejected", {"status": "accept_failed", "message": "⚠️ 消息受理未确认，请刷新后重试。"})
+                        return
+                    accepted = True
+                    accepted_history = list(snap["history"])
+                else:
+                    try:
+                        current = registry.accept_preset(runtime, username, state, start_epoch, turn_token, preset)
+                    except (HistoryReadError, OSError):
+                        yield _sse("rejected", {"status": "preset_save_failed", "message": "⚠️ 会话设置保存失败，请重试或开启新对话。"})
+                        return
+                    if not current:
+                        yield _sse("rejected", {"status": "conversation_changed", "message": "⚠️ 对话已变更，请刷新后重试。"})
+                        return
+                if db_mode and (state.epoch != start_epoch or (turn_abort is not None and turn_abort.event.is_set())):
                     return
                 start_payload = {"message": message, "preset": preset.public_settings()}
-                if image_id and preview_store is not None and start_lock is not None:
+                if db_mode:
+                    start_payload["turn_id"] = turn_id
+                    if db_image:
+                        start_payload["preview_id"] = db_image["id"]
+                if not db_mode and image_id and preview_store is not None and start_lock is not None:
                     with start_lock:
                         if state.epoch == start_epoch:
                             preview_id = preview_store.capture(username, image_id, prepared["history"][-1])
@@ -1242,6 +1379,8 @@ def chat_event_stream(
                 if tokens is not None and tokens >= 0 and (last_live_tokens is None or tokens > last_live_tokens):
                     last_live_tokens = tokens
                     yield _sse("usage", {"completion_tokens": tokens})
+                if db_mode and state.epoch != start_epoch:
+                    return
                 if delta_answer or delta_reasoning:
                     yield _sse(
                         "delta",
@@ -1258,8 +1397,16 @@ def chat_event_stream(
                     "delta",
                     {"answer": delta_answer, "reasoning": delta_reasoning},
                 )
+            if db_mode and state.epoch != start_epoch:
+                return
             t_final = time.monotonic()
             result = event["result"]
+            if db_mode:
+                result["save_status"] = save_db_reply(answer, reasoning, "error" if result["error"] else "completed")
+                if result["save_status"] == "saved" and (answer or reasoning):
+                    result["history"] = list(accepted_history) + [{"role": "assistant", "content": _normalize_final(answer), "reasoning_text": _normalize_final(reasoning), "status": "error" if result["error"] else "completed"}]
+                else:
+                    result["history"] = list(accepted_history)
             def finish():
                 persisted = registry.finish_turn(
                     username, state, start_epoch, history=result["history"],
@@ -1277,10 +1424,16 @@ def chat_event_stream(
                 with start_lock:
                     persisted = finish()
             payload = _done_payload(runtime, reply, result, turn)
+            if db_mode:
+                payload["image_kept"] = bool(state.active_image_id)
+                if result["save_status"] == "failed":
+                    payload["turn_id"] = turn_id
             if not persisted:
                 # 期间被清空：会话累计改按清空后的状态显示，不回填旧上下文
                 payload["cumulative_usage"] = format_cumulative(state.usage_state)
             payload.update(turn_speed_fields(reply, t0, t_first, t_final))
+            if db_mode and state.epoch != start_epoch:
+                return
             yield _sse("done", payload)
             return
     except TurnAborted:
@@ -1291,13 +1444,19 @@ def chat_event_stream(
         # 中止/取消与正常完成共用同一结算入口：已发生的调用保留原 call_id，
         # 明细与可计入的 token（如已报告的摘要）在同一事务提交，未知用量
         # 保留 NULL；正常完成的轮次在核心收尾事务已提交，按 settled 跳过
+        if db_mode and accepted and not db_finished and (prev_answer or prev_reasoning):
+            save_status = save_db_reply(prev_answer, prev_reasoning, "interrupted")
+            if save_status == "saved":
+                partial = list(accepted_history) + [{"role": "assistant", "content": _normalize_final(prev_answer), "reasoning_text": _normalize_final(prev_reasoning), "status": "interrupted"}]
+                registry.finish_turn(username, state, start_epoch, history=partial,
+                                     usage_state=state.usage_state, stage_state=state.stage_state)
         _settle_unsettled_calls(runtime, call_recorder)
         # 写回核心给出的图片状态（被拒、断连、异常路径同样适用）；
         # 期间被清空则 epoch 已变，写回自动放弃，临时文件由清空删除
         if preview_id and preview_store is not None and start_lock is not None:
             with start_lock:
                 preview_store.discard_pending(username, preview_id)
-        if prepared is not None:
+        if prepared is not None and not db_mode:
             registry.sync_image_state(
                 username, state, start_epoch, prepared["image_state"]
             )
@@ -1467,6 +1626,39 @@ class ImagePreviews:
         return None
 
 
+class DeferredDbSave:
+    """让核心负责结算；数据库回答保存由 API 在拿到完整思考内容后执行。"""
+    def save(self, history, **kwargs):
+        return True
+
+
+class FailedReplyCache:
+    """短期、限量保存已生成但写入失败的内容。"""
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.items = {}
+
+    def put(self, username, turn_id, data):
+        with self.lock:
+            self.prune()
+            if len(data["content"]) + len(data["reasoning"]) <= 2_000_000:
+                while len(self.items) >= 32:
+                    self.items.pop(next(iter(self.items)))
+                self.items[(username, turn_id)] = (time.monotonic(), data)
+
+    def prune(self):
+        now = time.monotonic()
+        for key, (created, _) in list(self.items.items()):
+            if now - created > 600:
+                self.items.pop(key, None)
+
+    def clear(self, username):
+        with self.lock:
+            for key in list(self.items):
+                if key[0] == username:
+                    self.items.pop(key, None)
+
+
 class BackgroundGenerations:
     """Account-scoped background workers with bounded, ephemeral SSE replay."""
 
@@ -1504,7 +1696,7 @@ class BackgroundGenerations:
                 item["condition"].notify_all()
 
     def start(self, username, generation_id, factory, abort, history_length):
-        if not generation_id or len(generation_id) > 100 or not all(c.isalnum() or c in "-_" for c in generation_id):
+        if not generation_id or len(generation_id) > 100 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in generation_id):
             raise HTTPException(status_code=400, detail="无效的生成标识")
         with self.lock:
             self._prune()
@@ -1558,7 +1750,7 @@ class BackgroundGenerations:
                 item["condition"].notify_all()
 
     def operation(self, username, generation_id, action):
-        if not generation_id or len(generation_id) > 100 or not all(c.isalnum() or c in "-_" for c in generation_id):
+        if not generation_id or len(generation_id) > 100 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in generation_id):
             raise HTTPException(status_code=400, detail="无效的生成标识")
         with self.lock:
             self._prune()
@@ -1630,6 +1822,7 @@ def create_api_app(
     app.state.registry = registry if registry is not None else ChatRegistry(image_store)
     app.state.generations = BackgroundGenerations()
     app.state.previews = ImagePreviews(image_store)
+    app.state.failed_replies = FailedReplyCache()
     try:
         image_store.cleanup_expired()
     except Exception:
@@ -1723,24 +1916,44 @@ def create_api_app(
     def history(preview_id: str | None = None, username: str = Depends(_current_user)):
         with app.state.generations.lock:
             if preview_id is not None:
-                preview = app.state.previews.get(username, preview_id)
+                try:
+                    if runtime.chat_store is not None:
+                        preview = runtime.chat_store.get_image(username, preview_id)
+                        mime = preview["mime_type"] if preview else None
+                    else:
+                        preview = app.state.previews.get(username, preview_id)
+                        mime = preview["mime"] if preview else None
+                except DatabaseError:
+                    raise HTTPException(status_code=503, detail="图片读取失败，请稍后重试") from None
                 if preview is None:
                     raise HTTPException(status_code=404, detail="图片预览不存在")
-                return Response(content=preview["data"], media_type=preview["mime"],
+                return Response(content=preview["data"], media_type=mime,
                                 headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
-            state = app.state.registry.get_state(runtime, username)
+            try:
+                state = app.state.registry.get_state(runtime, username)
+                if runtime.chat_store is not None:
+                    with app.state.registry._lock:
+                        snap = runtime.chat_store.snapshot(username)
+                        state.history = snap["history"]
+                        state.preset = ConversationPreset(**snap["preset"]) if snap.get("preset") else None
+                        state.stage_state = snap.get("stage_state") or dialogue_state.new_stage_state()
+                        state.epoch = snap["epoch"]
+                        state.active_image_id = snap.get("active_image_id")
+                        state.image_previews = snap.get("image_previews", [])
+            except DatabaseError:
+                raise HTTPException(status_code=503, detail="会话读取失败，请稍后重试") from None
             generation = app.state.generations.current(username)
             result = {
                 "history": list(state.history),
                 "notice": state.load_error or "",
                 "preset": state.preset.public_settings() if state.preset else None,
             }
-            previews = app.state.previews.history(username, result["history"])
+            previews = state.image_previews if runtime.chat_store is not None else app.state.previews.history(username, result["history"])
             if previews:
                 result["image_previews"] = previews
-            if username in app.state.previews.missing:
+            if runtime.chat_store is None and username in app.state.previews.missing:
                 result["image_preview_missing"] = True
-            active_preview = app.state.previews.active(username, state.image_state.get("path"))
+            active_preview = state.active_image_id if runtime.chat_store is not None else app.state.previews.active(username, state.image_state.get("path"))
             if active_preview:
                 result["active_preview_id"] = active_preview
         if generation is not None:
@@ -1755,9 +1968,37 @@ def create_api_app(
             if ok:
                 app.state.generations.clear(username)
                 app.state.previews.clear(username)
+                app.state.failed_replies.clear(username)
         if not ok:
             return {"ok": False, "message": "⚠️ 清空未成功，请稍后重试。"}
         return {"ok": True, "message": "🗑️ 已开启新对话。"}
+
+    @app.post("/api/chat/retry-save", dependencies=[Depends(_same_origin)])
+    def retry_save(body: dict, username: str = Depends(_current_user)):
+        turn_id = body.get("turn_id")
+        if not isinstance(turn_id, str):
+            raise HTTPException(status_code=400, detail="无效的轮次标识")
+        cache = app.state.failed_replies
+        with app.state.generations.lock, cache.lock:
+            cache.prune()
+            entry = cache.items.get((username, turn_id))
+            if entry is None or runtime.chat_store is None:
+                raise HTTPException(status_code=404, detail="保存重试已过期或不存在")
+            _, data = entry
+            try:
+                with app.state.registry._lock:
+                    if not runtime.chat_store.finish_turn(username, **data):
+                        raise HTTPException(status_code=409, detail="对话已改变，无法保存")
+                    snap = runtime.chat_store.snapshot(username)
+                    state = app.state.registry._states.get(username)
+                    if state is not None and state.epoch == snap["epoch"]:
+                        state.history = snap["history"]
+                        state.stage_state = snap.get("stage_state") or dialogue_state.new_stage_state()
+                        state.image_previews = snap.get("image_previews", [])
+                        state.active_image_id = snap.get("active_image_id")
+            except DatabaseError:
+                raise HTTPException(status_code=503, detail="保存失败，请稍后重试") from None
+            return {"ok": True}
 
     @app.post("/api/reasoning/translate", dependencies=[Depends(_same_origin)])
     async def translate_thoughts(body: ReasoningTranslationBody, username: str = Depends(_current_user)):
@@ -1859,7 +2100,10 @@ def create_api_app(
     @app.delete("/api/images", dependencies=[Depends(_same_origin)])
     def remove_image(username: str = Depends(_current_user)):
         """用户显式移除图片（含上一条消息附图，阻止后续轮次重新附带）。"""
-        ok = app.state.registry.clear_image(username)
+        try:
+            ok = app.state.registry.clear_image(username, runtime)
+        except DatabaseError:
+            raise HTTPException(status_code=503, detail="图片状态服务暂时不可用") from None
         if not ok:
             return {"ok": False, "message": "⚠️ 回答生成中，请结束后再移除图片。"}
         return {"ok": True}
@@ -1874,6 +2118,8 @@ def create_api_app(
             return app.state.generations.operation(username, body.generation_id, body.action)
         if body.action != "create":
             raise HTTPException(status_code=400, detail="不支持的操作")
+        if body.generation_id is not None and (not body.generation_id or len(body.generation_id) > 100 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in body.generation_id)):
+            raise HTTPException(status_code=400, detail="无效的生成标识")
         if body.mode not in MODES:
             raise HTTPException(status_code=400, detail="不支持的模式")
         image_id = None
@@ -1891,7 +2137,7 @@ def create_api_app(
         if body.background:
             return app.state.generations.start(username, body.generation_id, lambda: chat_event_stream(
                 app.state.runtime, app.state.registry, username, body, ip, resolved,
-                image_id=image_id, turn_abort=turn_abort, start_lock=app.state.generations.lock, preview_store=app.state.previews), turn_abort, len(app.state.registry.get_state(runtime, username).history))
+                image_id=image_id, turn_abort=turn_abort, start_lock=app.state.generations.lock, preview_store=app.state.previews, failed_replies=app.state.failed_replies), turn_abort, len(app.state.registry.get_state(runtime, username).history))
         return ClosingStreamingResponse(
             chat_event_stream(
                 app.state.runtime,
@@ -1902,6 +2148,7 @@ def create_api_app(
                 resolved,
                 image_id=image_id,
                 turn_abort=turn_abort,
+                failed_replies=app.state.failed_replies,
             ),
             media_type="text/event-stream",
             headers={
@@ -1918,6 +2165,8 @@ def create_api_app(
         username: str = Depends(_current_user),
     ):
         """继续生成：服务端历史 + build_continue_message + force_continue=True。"""
+        if body.generation_id is not None and (not body.generation_id or len(body.generation_id) > 100 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in body.generation_id)):
+            raise HTTPException(status_code=400, detail="无效的生成标识")
         if body.mode not in MODES:
             raise HTTPException(status_code=400, detail="不支持的模式")
         resolved = _resolve_turn_settings(app.state.runtime, body)
@@ -1926,7 +2175,7 @@ def create_api_app(
         if body.background:
             return app.state.generations.start(username, body.generation_id, lambda: chat_event_stream(
                 app.state.runtime, app.state.registry, username, body, ip, resolved,
-                force_continue=True, turn_abort=turn_abort, start_lock=app.state.generations.lock), turn_abort, len(app.state.registry.get_state(runtime, username).history))
+                force_continue=True, turn_abort=turn_abort, start_lock=app.state.generations.lock, failed_replies=app.state.failed_replies), turn_abort, len(app.state.registry.get_state(runtime, username).history))
         return ClosingStreamingResponse(
             chat_event_stream(
                 app.state.runtime,
@@ -1937,6 +2186,7 @@ def create_api_app(
                 resolved,
                 force_continue=True,
                 turn_abort=turn_abort,
+                failed_replies=app.state.failed_replies,
             ),
             media_type="text/event-stream",
             headers={

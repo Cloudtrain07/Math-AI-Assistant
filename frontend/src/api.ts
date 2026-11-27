@@ -30,6 +30,7 @@ export interface DonePayload {
   cumulative_usage: string
   save_note: string
   save_status: string | null
+  turn_id?: string
   daily_status: string | null
   daily_note: string
   daily_used: number | null
@@ -194,6 +195,26 @@ export async function clearConversation(): Promise<{
 }> {
   const resp = await fetch('/api/clear', { method: 'POST' })
   return await resp.json()
+}
+
+export class RetrySaveError extends Error {
+  constructor(message: string, public status: number) { super(message) }
+}
+
+/** 仅重试持久化服务端已完成的回答，不重新请求模型。 */
+export async function retrySave(turnId: string): Promise<void> {
+  const resp = await fetch('/api/chat/retry-save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ turn_id: turnId }),
+  })
+  const body = await readJson(resp)
+  if (!resp.ok || body?.ok !== true) {
+    const fallback = resp.status === 404 ? '这条回答已过期，无法重试保存。'
+      : resp.status === 409 ? '对话已变化，无法保存这条回答。'
+      : '保存失败，请稍后重试。'
+    throw new RetrySaveError(typeof body?.detail === 'string' ? body.detail : fallback, resp.status)
+  }
 }
 
 /** 登录后读取界面设置清单；读取失败返回 null（前端按缺省值展示）。 */

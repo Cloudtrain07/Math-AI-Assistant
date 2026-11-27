@@ -4,12 +4,35 @@ import {
   continueChat,
   fetchAdminStats,
   fetchHistory,
+  retrySave,
   streamChat,
   uploadImage,
 } from './api'
 
 afterEach(() => {
   vi.unstubAllGlobals()
+})
+
+describe('retrySave', () => {
+  it('只提交轮次标识并处理已保存结果', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    vi.stubGlobal('fetch', fetchMock)
+    await retrySave('turn-1')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledWith('/api/chat/retry-save', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ turn_id: 'turn-1' }),
+    }))
+  })
+
+  it('持久化失败时保留错误，不把失败视为成功', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ detail: '数据库不可用' }), { status: 503 })))
+    await expect(retrySave('turn-1')).rejects.toThrow('数据库不可用')
+  })
+
+  it('返回过期状态供界面关闭无效重试', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('', { status: 404 })))
+    await expect(retrySave('turn-1')).rejects.toMatchObject({ status: 404 })
+  })
 })
 
 describe('uploadImage（上传阶段停止）', () => {

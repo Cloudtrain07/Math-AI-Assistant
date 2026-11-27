@@ -390,15 +390,23 @@ def seed_accounts(db) -> list[dict]:
     return created
 
 
-def write_history_file(runtime, username: str, messages: list[dict]) -> None:
-    """预置账号历史文件（触发摘要压缩用）。"""
-    history_dir = Path(runtime.data_dir) / "history"
-    history_dir.mkdir(parents=True, exist_ok=True)
-    from core.storage import safe_account_name
+def seed_chat_history(runtime, username: str, messages: list[dict]) -> None:
+    """预置 MySQL 历史以触发摘要，测试当天的提问计数不含种子数据。"""
+    from uuid import uuid4
 
-    (history_dir / f"{safe_account_name(username)}.json").write_text(
-        json.dumps(messages, ensure_ascii=False), encoding="utf-8"
-    )
+    from core.dialogue_state import new_stage_state
+    from core.prompts import MODE_ANSWER, build_system_prompt
+
+    store = runtime.chat_store
+    epoch = store.snapshot(username)["epoch"]
+    preset = {"level": "高中", "mode": MODE_ANSWER, "system_prompt": build_system_prompt("高中", MODE_ANSWER)}
+    for user, assistant in zip(messages[::2], messages[1::2], strict=True):
+        turn_id = str(uuid4())
+        assert store.accept_turn(
+            username, epoch=epoch, turn_id=turn_id, content=user["content"],
+            preset=preset, stage_state=new_stage_state(), event_date="2000-01-01",
+        )
+        assert store.finish_turn(username, epoch=epoch, turn_id=turn_id, content=assistant["content"])
 
 
 def free_port() -> int:

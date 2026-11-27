@@ -27,9 +27,16 @@ def image_to_data_url(image_path: str) -> str:
     if path.stat().st_size > MAX_IMAGE_BYTES:
         raise ValueError("图片超过 10MB，请压缩后再试")
 
+    return image_bytes_to_data_url(path.read_bytes())
+
+
+def image_bytes_to_data_url(data: bytes) -> str:
+    """将数据库中保存的原图按与上传文件相同的规则预处理。"""
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("图片超过 10MB，请压缩后再试")
     from PIL import Image
 
-    with Image.open(path) as img:
+    with Image.open(io.BytesIO(data)) as img:
         img = img.convert("RGB")
         if max(img.size) > MAX_EDGE:
             ratio = MAX_EDGE / max(img.size)

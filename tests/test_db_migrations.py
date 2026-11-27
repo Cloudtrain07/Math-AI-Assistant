@@ -15,6 +15,10 @@ from core.db.errors import SchemaVersionError
 from db_support import db_database, mysql_params  # noqa: F401  (pytest fixture 注册)
 
 EXPECTED_TABLES = {
+    "chat_conversations",
+    "chat_images",
+    "chat_active_images",
+    "chat_messages",
     "schema_migrations",
     "accounts",
     "login_sessions",
@@ -52,6 +56,10 @@ def _columns_of(db, table: str) -> dict[str, dict]:
 # 固定删表顺序：子表（外键引用方）先删，父表最后——无序集合迭代曾导致
 # 先删 accounts 时仍被 login_sessions 外键引用（MySQL 3730）而随机失败
 _DROP_ORDER = (
+    "chat_messages",
+    "chat_active_images",
+    "chat_images",
+    "chat_conversations",
     "login_sessions",
     "model_calls",
     "question_events",
@@ -77,8 +85,8 @@ def _reset_to_v1_only(db) -> None:
 def test_empty_db_migration_applies_all_versions(db_database):
     """空库初始化：迁移到最新版本，v1/v2/v3 校验记录与 v2/v3 结构到位。"""
     applied = migrations._load_applied(db_database)
-    assert set(applied) == {1, 2, migrations.MAX_SCHEMA_VERSION}
-    assert migrations.MAX_SCHEMA_VERSION == 3
+    assert set(applied) == {1, 2, 3, 4}
+    assert migrations.MAX_SCHEMA_VERSION == 4
     assert applied[1]["checksum"] == migrations._checksum(migrations.MIGRATIONS[0][3])
     assert applied[2]["checksum"] == migrations._checksum(migrations.MIGRATIONS[1][3])
     assert applied[3]["checksum"] == migrations._checksum(migrations.MIGRATIONS[2][3])
@@ -113,7 +121,7 @@ def test_run_migrations_returns_newly_applied_versions(db_database):
     for table in _DROP_ORDER:
         db_database.execute(f"DROP TABLE IF EXISTS {table}")
     newly = migrations.run_migrations(db_database)
-    assert newly == [1, 2, 3]
+    assert newly == [1, 2, 3, 4]
     again = migrations.run_migrations(db_database)
     assert again == []
 
@@ -142,7 +150,7 @@ def test_migration_recovers_after_interrupted_version_record(db_database):
     assert migrations._load_applied(db_database) == {}
     migrations.run_migrations(db_database)
     applied = migrations._load_applied(db_database)
-    assert set(applied) == {1, 2, 3}
+    assert set(applied) == {1, 2, 3, 4}
     assert applied[2]["checksum"] == migrations._checksum(migrations.MIGRATIONS[1][3])
     assert applied[3]["checksum"] == migrations._checksum(migrations.MIGRATIONS[2][3])
     assert _table_names(db_database) == EXPECTED_TABLES
@@ -165,7 +173,7 @@ def test_in_place_upgrade_from_v1(db_database):
     )
     # 原地升级：应用 v2+v3，v1/v2 校验记录保持
     newly = migrations.run_migrations(db_database)
-    assert newly == [2, 3]
+    assert newly == [2, 3, 4]
     applied = migrations._load_applied(db_database)
     assert applied[1]["checksum"] == migrations._checksum(migrations.MIGRATIONS[0][3])
     assert applied[2]["checksum"] == migrations._checksum(migrations.MIGRATIONS[1][3])
@@ -195,7 +203,7 @@ def test_upgrade_backfills_confirmable_v1_bases(db_database):
     db.execute("UPDATE account_usage_daily SET tokens_inc = 30"
                " WHERE event_date = '2026-01-10' AND account = 'hist1'")
     newly = migrations.run_migrations(db_database)
-    assert newly == [2, 3]
+    assert newly == [2, 3, 4]
     # 可确认的基数：标记回填为已导入；数字与增量原样保留
     row = db.query_one(
         "SELECT tokens_base, tokens_inc, tokens_base_imported"
@@ -291,3 +299,19 @@ def test_check_schema_rejects_stale_version(db_database):
     db_database.execute("DELETE FROM schema_migrations WHERE version = 3")
     with pytest.raises(SchemaVersionError, match="core.db_cli migrate"):
         migrations.check_schema(db_database)
+
+
+def test_v4_interrupted_migration_rejects_incompatible_existing_table(db_database):
+    db_database.execute("DELETE FROM schema_migrations WHERE version=4")
+    db_database.execute("ALTER TABLE chat_images MODIFY data LONGBLOB NOT NULL")
+    with pytest.raises(SchemaVersionError, match="表结构不一致"):
+        migrations.run_migrations(db_database)
+    assert 4 not in migrations._load_applied(db_database)
+
+
+def test_v4_interrupted_migration_rejects_wrong_foreign_key(db_database):
+    db_database.execute("DELETE FROM schema_migrations WHERE version=4")
+    db_database.execute("ALTER TABLE chat_messages DROP FOREIGN KEY fk_chat_message_image")
+    with pytest.raises(SchemaVersionError, match="表结构不一致"):
+        migrations.run_migrations(db_database)
+    assert 4 not in migrations._load_applied(db_database)

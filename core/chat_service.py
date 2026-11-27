@@ -9,7 +9,7 @@ from core.call_accounting import (
 from core.db.errors import DatabaseError
 from core.llm_client import TurnAborted
 from core.math_format import normalize_math_text
-from core.vision_client import image_to_data_url
+from core.vision_client import image_to_data_url, image_bytes_to_data_url
 from core.usage import (
     estimate_tokens,
     get_usage_part,
@@ -169,13 +169,17 @@ def route_image_for_turn(
 
         elif supports_vision:
             try:
-                image_data_url = image_to_data_url(image_path)
+                image_data_url = (image_bytes_to_data_url(image_state["data"])
+                                  if "data" in image_state else image_to_data_url(image_path))
             except Exception as exc:
+                if "data" in image_state:
+                    reject_message = "⚠️ 图片读取失败，请重试。"
+                    return {"history": new_history, "image_data_url": None, "image_state": new_image_state, "image_status": "", "reject_message": reject_message}
                 # 读图失败仍继续发送文字
                 image_status = f"⚠️ 图片读取失败（{exc}），已按纯文本发送。"
                 new_image_state = {"path": None, "fresh": False}
             else:
-                new_image_state = {"path": image_path, "fresh": False}
+                new_image_state = {**image_state, "path": image_path, "fresh": False}
                 new_history[-1] = {
                     "role": "user",
                     "content": f"{new_history[-1]['content']}\n{image_note}",
@@ -652,6 +656,7 @@ def prepare_chat_turn(
     force_continue: bool = False,
     attach_image: bool = True,
     turn_token: int | None = None,
+    defer_question: bool = False,
 ) -> dict:
     """检查输入和额度，推进阶段、处理图片，并取得本轮保存标记。
 
@@ -743,7 +748,8 @@ def prepare_chat_turn(
         f"长度={len(message)}",
     )
     try:
-        daily_usage_store.add_question(date, username)
+        if not defer_question:
+            daily_usage_store.add_question(date, username)
     except Exception as exc:
         # 数据库模式（严格口径）：提问计数缺失时不得继续调用模型，在受理点
         # 拒绝本轮；JSON 模式沿用旧行为：记日志后继续
@@ -824,6 +830,7 @@ def run_chat_turn(
     image_only_prompt: str,
     image_note: str,
     force_continue: bool = False,
+    defer_question: bool = False,
     attach_image: bool = True,
     turn_token: int | None = None,
     max_output_tokens: int | None = None,
@@ -857,6 +864,7 @@ def run_chat_turn(
         image_only_prompt=image_only_prompt,
         image_note=image_note,
         force_continue=force_continue,
+        defer_question=defer_question,
         attach_image=attach_image,
         turn_token=turn_token,
     )
