@@ -22,3 +22,7 @@ data/
 
 # 本机远程访问私有配置（含隧道 token，勿提交）
 远程访问/
+
+# Optional local app icon and model aliases
+/math_assistant.ico
+/core/provider_overrides.py

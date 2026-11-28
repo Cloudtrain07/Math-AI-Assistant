@@ -228,9 +228,17 @@ _THINKING_STYLES: dict[str, tuple[tuple[str, ...], frozenset | None, str | None,
 }
 
 
+from importlib.util import find_spec
+
+if find_spec("core.provider_overrides") is not None:
+    from core.provider_overrides import MODEL_ALIASES
+else:
+    MODEL_ALIASES = {}
+
+
 def _match_thinking_style(model: str | None) -> str:
     name = str(model or "").strip().lower()
-    return _TARGET_MODELS.get(name, _THINKING_STYLE_LEGACY)
+    return _TARGET_MODELS.get(MODEL_ALIASES.get(name, name), _THINKING_STYLE_LEGACY)
 
 
 def get_model_thinking_capability(provider: dict | None, model: str | None) -> dict:
