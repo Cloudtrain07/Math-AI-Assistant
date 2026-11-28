@@ -505,6 +505,56 @@ def _run_migration_5(db) -> None:
         raise SchemaVersionError("迁移 5 日志表结构不一致")
 
 
+_MIGRATION_6_STATEMENTS = [
+    """CREATE TABLE IF NOT EXISTS account_preferences (
+      username VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
+      provider_id LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+      updated_at DATETIME(6) NOT NULL,
+      CONSTRAINT fk_account_preferences_account
+        FOREIGN KEY (username) REFERENCES accounts(username) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"""
+]
+
+
+def _run_migration_6(db) -> None:
+    _run_statements(db, _MIGRATION_6_STATEMENTS)
+    columns = db.query_all(
+        "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLLATION_NAME"
+        " FROM information_schema.columns WHERE table_schema=DATABASE()"
+        " AND table_name='account_preferences'"
+    )
+    actual = {
+        row["COLUMN_NAME"]: (row["COLUMN_TYPE"].lower(), row["IS_NULLABLE"], row["COLLATION_NAME"])
+        for row in columns
+    }
+    expected = {
+        "username": ("varchar(32)", "NO", _EXACT_ID_COLLATION),
+        "provider_id": ("longtext", "NO", _EXACT_ID_COLLATION),
+        "updated_at": ("datetime(6)", "NO", None),
+    }
+    table = db.query_one(
+        "SELECT ENGINE FROM information_schema.tables WHERE table_schema=DATABASE()"
+        " AND table_name='account_preferences'"
+    )
+    primary = db.query_all(
+        "SELECT COLUMN_NAME FROM information_schema.statistics WHERE table_schema=DATABASE()"
+        " AND table_name='account_preferences' AND index_name='PRIMARY' ORDER BY SEQ_IN_INDEX"
+    )
+    foreign = db.query_all(
+        "SELECT k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, r.DELETE_RULE"
+        " FROM information_schema.key_column_usage k"
+        " JOIN information_schema.referential_constraints r USING (CONSTRAINT_SCHEMA, CONSTRAINT_NAME)"
+        " WHERE k.table_schema=DATABASE() AND k.table_name='account_preferences'"
+    )
+    if (
+        actual != expected or not table or table["ENGINE"].lower() != "innodb"
+        or [row["COLUMN_NAME"] for row in primary] != ["username"]
+        or foreign != [{"COLUMN_NAME": "username", "REFERENCED_TABLE_NAME": "accounts",
+                        "REFERENCED_COLUMN_NAME": "username", "DELETE_RULE": "CASCADE"}]
+    ):
+        raise SchemaVersionError("迁移 6 账号偏好表结构不一致")
+
+
 # (版本, 名称, 执行函数, 校验输入)。校验输入是对该迁移全部 SQL 文本的
 # 规范化列表，保证同一迁移在任何环境校验值一致。
 MIGRATIONS: list[tuple[int, str, Callable, list[str]]] = [
@@ -513,6 +563,7 @@ MIGRATIONS: list[tuple[int, str, Callable, list[str]]] = [
     (3, "backfill_imported_flags", lambda db: _run_statements(db, _MIGRATION_3_STATEMENTS), _MIGRATION_3_STATEMENTS),
     (4, "chat_persistence", _run_migration_4, _MIGRATION_4_STATEMENTS),
     (5, "durable_call_accounting", _run_migration_5, _MIGRATION_5_STATEMENTS),
+    (6, "account_preferences", _run_migration_6, _MIGRATION_6_STATEMENTS),
 ]
 
 MAX_SCHEMA_VERSION = MIGRATIONS[-1][0]

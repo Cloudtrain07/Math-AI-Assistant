@@ -106,6 +106,7 @@ export interface SettingsInfo {
   reasoning_translation?: { service: string; max_units: number }
   providers: ProviderOption[]
   default_provider: string | null
+  account_provider_preference: { available_provider_ids: string[] } | null
   levels: string[]
   modes: string[]
   default_level: string
@@ -238,14 +239,52 @@ export async function retrySave(turnId: string): Promise<void> {
 }
 
 /** 登录后读取界面设置清单；读取失败返回 null（前端按缺省值展示）。 */
-export async function fetchSettings(): Promise<SettingsInfo | null> {
-  const resp = await fetch('/api/settings')
+function expectedAccount(username: string): Record<string, string> {
+  return { 'X-MAA-Expected-Account': encodeURIComponent(username) }
+}
+
+export async function fetchSettings(username: string): Promise<SettingsInfo | null> {
+  const resp = await fetch('/api/settings', { cache: 'no-store', headers: expectedAccount(username) })
   if (!resp.ok) return null
   try {
     return (await resp.json()) as SettingsInfo
   } catch {
     return null
   }
+}
+
+export interface AccountProviderPreference {
+  provider_id: string | null
+  revision: string | null
+}
+
+const providerPreferencePath = '/api/settings/provider-preference'
+
+async function readPreferenceResult(response: Response): Promise<AccountProviderPreference> {
+  const body = await readJson(response)
+  if (body?.provider_id === null && body?.revision === null) return body
+  if (typeof body?.provider_id === 'string' && typeof body?.revision === 'string') return body
+  throw new Error('偏好响应无效')
+}
+
+export async function fetchProviderPreference(username: string): Promise<AccountProviderPreference> {
+  const response = await fetch(providerPreferencePath, {
+    cache: 'no-store', headers: expectedAccount(username),
+  })
+  if (!response.ok) throw new Error('偏好读取失败')
+  return readPreferenceResult(response)
+}
+
+export async function writeProviderPreference(
+  username: string, providerId: string, revision: string | null,
+): Promise<{ saved: boolean; preference: AccountProviderPreference }> {
+  const response = await fetch(providerPreferencePath, {
+    method: 'PUT',
+    headers: { ...expectedAccount(username), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ provider_id: providerId, expected_revision: revision }),
+  })
+  if (!response.ok && response.status !== 409) throw new Error('偏好保存失败')
+  return { saved: response.ok, preference: await readPreferenceResult(response) }
 }
 
 export class TurnHttpError extends Error {

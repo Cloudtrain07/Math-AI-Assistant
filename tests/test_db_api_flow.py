@@ -634,3 +634,32 @@ def test_profile_read_failure_is_reported_by_settings_but_chat_uses_default(db_e
         events = dict(_read_sse(env, client, {"message": "解这个方程"}))
         assert events["start"]["preset"]["level"] == "高中"
         assert events["done"]["error"] == ""
+
+def test_account_provider_preference_uses_session_and_rejects_stale_writes(db_env):
+    url = f"{db_env.base}/api/settings/provider-preference"
+    headers = {"X-MAA-Expected-Account": "user1"}
+    body = {"provider_id": "fake-db-provider", "expected_revision": None}
+
+    with httpx.Client() as anonymous, closing(_login(db_env)) as client:
+        assert anonymous.get(url).status_code == 401
+        assert anonymous.put(url, headers=headers, json=body).status_code == 401
+        assert client.get(url).json() == {"provider_id": None, "revision": None}
+        assert db_env.db.query_one("SELECT username FROM account_preferences") is None
+
+        assert client.put(url, headers=headers, json={**body, "provider_id": "missing"}).status_code == 422
+        assert client.put(url, headers={"X-MAA-Expected-Account": "user2"}, json=body).status_code == 403
+        assert client.put(url, headers=headers, json={**body, "username": "user2"}).status_code == 422
+
+        saved = client.put(url, headers=headers, json=body)
+        assert saved.status_code == 200
+        assert saved.json()["provider_id"] == "fake-db-provider"
+        stale = client.put(url, headers=headers, json=body)
+        assert stale.status_code == 409
+        assert stale.json() == saved.json()
+        next_write = client.put(url, headers=headers, json={**body, "expected_revision": saved.json()["revision"]})
+        assert next_write.status_code == 200
+        assert next_write.json()["revision"] > saved.json()["revision"]
+
+        assert client.post(f"{db_env.base}/api/login", json={"username": "user2", "password": "db-pw-2"}).status_code == 200
+        assert client.get(url, headers=headers).status_code == 403
+        assert client.get(url).json() == {"provider_id": None, "revision": None}

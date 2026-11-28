@@ -124,9 +124,9 @@ from typing import Callable
 
 import anyio
 from fastapi import Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 from core.reasoning_translation import (
     BingTranslator, MAX_CONCURRENT, MAX_PARTS, MAX_TEXT_UNITS,
     SERVICE_NAME, TranslationError, validate_parts,
@@ -827,6 +827,13 @@ class LoginBody(BaseModel):
 class AdminResetPasswordBody(BaseModel):
     username: str
     new_password: str
+
+
+class ProviderPreferenceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider_id: StrictStr
+    expected_revision: StrictStr | None = Field(...)
 
 
 class TurnSettings(BaseModel):
@@ -2050,13 +2057,58 @@ def create_api_app(
         finally:
             active_translations -= 1
 
+    def check_expected_account(request: Request, username: str, *, required: bool = False):
+        expected = request.headers.get("X-MAA-Expected-Account")
+        if expected is None and not required:
+            return
+        if expected is None or urllib.parse.unquote(expected) != username:
+            raise HTTPException(status_code=403, detail="登录账号已变化，请刷新页面")
+
+    def preference_provider_ids(rt: AppRuntime) -> list[str]:
+        return [p["id"] for p in rt.ui_providers if p["id"] in rt.clients]
+
+    @app.get("/api/settings/provider-preference")
+    def read_provider_preference(request: Request, username: str = Depends(_current_user)):
+        check_expected_account(request, username)
+        if runtime.database is None:
+            raise HTTPException(status_code=404, detail="当前使用浏览器偏好")
+        from core.db import preferences_store
+
+        try:
+            current = preferences_store.read_provider(runtime.database, username)
+        except DatabaseError:
+            raise HTTPException(status_code=503, detail="偏好暂时无法读取") from None
+        return JSONResponse(current, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/settings/provider-preference", dependencies=[Depends(_same_origin)])
+    def write_provider_preference(
+        body: ProviderPreferenceBody, request: Request, username: str = Depends(_current_user),
+    ):
+        check_expected_account(request, username, required=True)
+        if runtime.database is None:
+            raise HTTPException(status_code=404, detail="当前使用浏览器偏好")
+        if body.provider_id not in preference_provider_ids(runtime):
+            raise HTTPException(status_code=422, detail="服务商当前不可用")
+        from core.db import preferences_store
+
+        try:
+            saved, current = preferences_store.write_provider(
+                runtime.database, username, body.provider_id, body.expected_revision,
+            )
+        except DatabaseError:
+            raise HTTPException(status_code=503, detail="偏好暂时无法保存") from None
+        return JSONResponse(current, status_code=200 if saved else 409,
+                            headers={"Cache-Control": "no-store"})
+
     @app.get("/api/settings")
-    def read_settings(username: str = Depends(_current_user)):
+    def read_settings(request: Request, response: Response, username: str = Depends(_current_user)):
         """界面设置清单：只含展示所需字段，全部来自当前注入的 runtime。
 
         不返回 base_url、api_key 环境变量、内部连接地址或客户端对象等
         非展示配置；默认模型与模型选项同源，前端无需二次推断。
         """
+        check_expected_account(request, username)
+        response.headers["Cache-Control"] = "no-store"
         rt = app.state.runtime
         account = _account_for(username)
         level = account.get("level") if account else None
@@ -2083,6 +2135,10 @@ def create_api_app(
             ],
             "default_provider": (
                 rt.default_provider["id"] if rt.default_provider else None
+            ),
+            "account_provider_preference": (
+                {"available_provider_ids": preference_provider_ids(rt)}
+                if rt.database is not None else None
             ),
             "levels": list(LEVELS),
             "modes": list(MODES),

@@ -14,6 +14,8 @@ import {
   fetchTurn,
   fetchMe,
   fetchSettings,
+  fetchProviderPreference,
+  writeProviderPreference,
   login as apiLogin,
   logout as apiLogout,
   removeImage as apiRemoveImage,
@@ -21,6 +23,7 @@ import {
   streamChat,
   uploadImage,
   type SettingsInfo,
+  type AccountProviderPreference,
   type TurnSettings,
   type StartPayload,
   type TeachingPreset,
@@ -42,7 +45,7 @@ import { OUTPUT_TOKENS_BOUNDS, WAIT_SECONDS_BOUNDS, parseWebLimit } from './webL
 import { modelThinking, providerView, syncEffort } from './settings'
 import { copyText } from './clipboard'
 import { formatAvgSpeed } from './speed'
-import { browserStorage, selectedProvider, saveProvider } from './providerPreference'
+import { browserStorage, clearImportedProvider, selectedProvider, saveProvider } from './providerPreference'
 
 interface ChatEntry {
   role: 'user' | 'assistant'
@@ -311,6 +314,22 @@ async function removePending() {
 const settings = ref<SettingsInfo | null>(null)
 const level = ref('高中')
 const providerId = ref<string | null>(null)
+const providerInitializing = ref(false)
+type PreferenceAction = { kind: 'settings' | 'read' } | { kind: 'write'; providerId: string }
+const failedPreference = ref<PreferenceAction | null>(null)
+let accountPreference: AccountProviderPreference | undefined
+let preferenceOperation = 0
+
+function resetProviderPreference() {
+  ++preferenceOperation
+  settings.value = null
+  providerId.value = null
+  providerInitializing.value = false
+  failedPreference.value = null
+  accountPreference = undefined
+}
+
+watch(() => me.value?.username, resetProviderPreference, { flush: 'sync' })
 const model = ref('')
 const thinking = ref(false)
 /** 当前模型的思考强度；null 表示该模型不提供强度选择（不随请求发送） */
@@ -323,6 +342,17 @@ const maxWaitSecondsInput = ref<string | number>('')
 const currentProvider = computed(
   () => settings.value?.providers.find((p) => p.id === providerId.value) ?? null,
 )
+const providerSendNotice = computed(() => {
+  if (providerInitializing.value) return '正在读取服务商偏好，请稍候。'
+  if (!settings.value) return '设置尚未载入，请在设置区重试。'
+  if (failedPreference.value?.kind === 'read') return '请重试读取偏好，或在设置区选择本轮服务商。'
+  const provider = currentProvider.value
+  if (!provider || !provider.models.includes(model.value)
+    || settings.value.account_provider_preference?.available_provider_ids.includes(provider.id) === false) {
+    return '请在设置区选择可用的服务商和模型。'
+  }
+  return ''
+})
 // 深度思考开关只在服务商支持时显示（与旧界面一致）；
 // 思考强度按当前模型的档位元数据显隐（Qwen3.7、MiMo 无强度选择）
 const supportsThinking = computed(() => currentProvider.value?.supports_thinking ?? false)
@@ -335,10 +365,7 @@ const modes = computed(() => settings.value?.modes ?? ['互动模式', '解答�
 watch(providerId, () => {
   const providers = settings.value?.providers ?? []
   model.value = providerView(providers, providerId.value).model
-  if (me.value && providerId.value && providers.some(p => p.id === providerId.value)) {
-    saveProvider(browserStorage(), me.value.username, providerId.value)
-  }
-})
+}, { flush: 'sync' })
 
 // 切换服务商或模型后同步思考强度：合法值保留，非法值换成新模型的默认档位，
 // 无档位的模型清空（不发送强度参数），不残留上一模型的档位
@@ -472,23 +499,113 @@ onBeforeUnmount(() => {
   headerResize?.disconnect()
   headerResize = null
   releaseMessageImages()
+  ++preferenceOperation
 })
 
 async function loadSettings() {
   const username = me.value?.username
-  const epoch = restoreEpoch
-  const loaded = await fetchSettings()
-  if (!username || username !== me.value?.username || epoch !== restoreEpoch) return
-  settings.value = loaded
+  if (!username) return
+  const operation = ++preferenceOperation
+  providerInitializing.value = true
+  failedPreference.value = null
+  try {
+    const s = await fetchSettings(username)
+    if (operation !== preferenceOperation) return
+    if (!s) throw new Error('设置读取失败')
+    settings.value = s
+    level.value = s.default_level
+    mode.value = s.default_mode
+    providerId.value = s.account_provider_preference === null
+      ? selectedProvider(browserStorage(), username, s.providers, s.default_provider)
+      : null
+    model.value = providerView(s.providers, providerId.value).model
+    thinking.value = s.default_thinking
+    effort.value = s.default_reasoning_effort
+    if (s.account_provider_preference) await restoreProviderPreference()
+  } catch {
+    if (operation === preferenceOperation) failedPreference.value = { kind: 'settings' }
+  } finally {
+    if (operation === preferenceOperation) providerInitializing.value = false
+  }
+}
+
+async function restoreProviderPreference() {
+  const username = me.value?.username
   const s = settings.value
-  if (!s) return
-  level.value = s.default_level
-  mode.value = s.default_mode
-  const selected = selectedProvider(browserStorage(), me.value?.username ?? '', s.providers, s.default_provider)
-  providerId.value = selected
-  model.value = providerView(s.providers, selected).model
-  thinking.value = s.default_thinking
-  effort.value = s.default_reasoning_effort
+  if (!username || !s?.account_provider_preference) return
+  const operation = ++preferenceOperation
+  providerInitializing.value = true
+  failedPreference.value = null
+  const available = s.account_provider_preference.available_provider_ids
+  providerId.value = null
+  try {
+    let current = await fetchProviderPreference(username)
+    if (operation !== preferenceOperation) return
+    accountPreference = current
+    if (current.revision === null) {
+      const legacy = selectedProvider(browserStorage(), username,
+        s.providers.filter(p => available.includes(p.id)), null)
+      if (legacy !== null) {
+        const result = await writeProviderPreference(username, legacy, null)
+        if (operation !== preferenceOperation) return
+        if (result.saved) clearImportedProvider(browserStorage(), username, legacy)
+        current = result.preference
+      }
+    }
+    accountPreference = current
+    providerId.value = current.provider_id !== null && available.includes(current.provider_id)
+      ? current.provider_id : s.default_provider
+  } catch {
+    if (operation === preferenceOperation) failedPreference.value = { kind: 'read' }
+  } finally {
+    if (operation === preferenceOperation) providerInitializing.value = false
+  }
+}
+
+async function persistProvider(provider: string) {
+  const username = me.value?.username
+  if (!username) return
+  const operation = ++preferenceOperation
+  failedPreference.value = null
+  try {
+    if (accountPreference === undefined) {
+      const current = await fetchProviderPreference(username)
+      if (operation !== preferenceOperation) return
+      accountPreference = current
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const result = await writeProviderPreference(username, provider, accountPreference.revision)
+      if (operation !== preferenceOperation) return
+      accountPreference = result.preference
+      if (result.saved) return
+    }
+  } catch {
+    if (operation !== preferenceOperation) return
+    // A lost response may have followed a committed write. Refresh the revision on retry.
+    accountPreference = undefined
+  }
+  failedPreference.value = { kind: 'write', providerId: provider }
+}
+
+function changeProvider(event: Event) {
+  const provider = (event.target as HTMLSelectElement).value
+  const username = me.value?.username
+  const s = settings.value
+  if (!username || !s?.providers.some(p => p.id === provider)
+    || s.account_provider_preference?.available_provider_ids.includes(provider) === false) return
+  providerId.value = provider
+  if (s.account_provider_preference === null) {
+    saveProvider(browserStorage(), username, provider)
+  } else {
+    void persistProvider(provider)
+  }
+}
+
+function retryProviderPreference() {
+  const action = failedPreference.value
+  if (action?.kind === 'write') void persistProvider(action.providerId)
+  else if (action?.kind === 'read') void restoreProviderPreference()
+  else if (action?.kind === 'settings') void loadSettings()
 }
 
 async function restoreHistory(resumeCurrent = true) {
@@ -803,6 +920,7 @@ async function runTurn(
 ) {
   // 历史恢复完成前（或读取失败未处理时）禁止发送：此时界面与服务端历史不一致
   if (sending.value || removingImage.value || historyBusy.value) return
+  if (kind === 'chat' && providerSendNotice.value) return
   const pendingUnsent = kind === 'chat' && pendingImage.value && !pendingImage.value.sent
   if (kind === 'chat' && !text && !pendingUnsent) return
   // 请求开始前验证覆盖值：无效时不进入发送流程、不清空输入草稿
@@ -811,6 +929,7 @@ async function runTurn(
     showComposerError(limits.error)
     return
   }
+  const requestSettings = currentTurnSettings(limits)
   composerError.value = ''
   stopError.value = ''
   accepted.value = false
@@ -874,7 +993,6 @@ async function runTurn(
     }
   }
 
-  const requestSettings = currentTurnSettings(limits)
   generationId = resumeId || Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
   let turnId = resumeId || generationId
   const onDelta = (d: { answer: string; reasoning: string }) => {
@@ -1113,7 +1231,8 @@ async function onClearClick() {
   if (epoch !== restoreEpoch) return
   if (result.ok) {
     historyLoading.value = true
-    const defaults = await fetchSettings().catch(() => null)
+    const username = me.value?.username
+    const defaults = username ? await fetchSettings(username).catch(() => null) : null
     if (epoch !== restoreEpoch) return
     releaseMessageImages()
     messages.value = []
@@ -1225,11 +1344,21 @@ async function onClearClick() {
         <div class="panel-grid">
           <label>
             服务商
-            <select v-model="providerId" :disabled="sending || !settings">
+            <select
+              :value="providerId ?? ''"
+              :disabled="sending || !settings || providerInitializing
+                || settings.account_provider_preference?.available_provider_ids.length === 0"
+              @change="changeProvider"
+            >
+              <option v-if="providerId === null" value="" disabled>请选择服务商</option>
               <option v-for="p in settings?.providers ?? []" :key="p.id" :value="p.id">
                 {{ p.name }}
               </option>
             </select>
+            <span v-if="failedPreference" role="status">偏好未同步</span>
+            <button v-if="failedPreference" type="button" @click.prevent="retryProviderPreference">
+              重试
+            </button>
           </label>
           <label>
             模型
@@ -1432,6 +1561,7 @@ async function onClearClick() {
           @click="toggleComposer(false)"
         >收起</button>
       </div>
+      <p v-if="providerSendNotice && !sending" class="turn-error composer-error" role="status">{{ providerSendNotice }}</p>
       <p v-if="mobile && composerError" class="turn-error composer-error" role="alert">{{ composerError }}</p>
       <div v-if="!preset && !historyBusy && !restoreNotice" class="teaching-setup">
         <p v-if="hasConversation">为当前对话选择学段和模式</p>
@@ -1470,8 +1600,8 @@ async function onClearClick() {
       </div>
 
       <div v-if="canRequestGuidance" class="guidance-actions">
-        <button class="chip" type="button" :disabled="sending || removingImage || historyBusy" @click="requestGuidance('只提示一步')">只提示一步</button>
-        <button class="chip" type="button" :disabled="sending || removingImage || historyBusy" @click="requestGuidance('看完整解答')">看完整解答</button>
+        <button class="chip" type="button" :disabled="sending || removingImage || historyBusy || !!providerSendNotice" @click="requestGuidance('只提示一步')">只提示一步</button>
+        <button class="chip" type="button" :disabled="sending || removingImage || historyBusy || !!providerSendNotice" @click="requestGuidance('看完整解答')">看完整解答</button>
       </div>
       <div v-if="sending && activeAssistant && (!mobile || !accepted)" class="live-stats" role="status">
         <template v-if="firstDeltaAt === null">等待模型响应 · 已用时 {{ elapsedSeconds }} 秒</template>
@@ -1518,7 +1648,7 @@ async function onClearClick() {
         <button
           v-else
           class="btn primary send"
-          :disabled="sending || removingImage || historyBusy || (!input.trim() && !(pendingImage && !pendingImage.sent))"
+          :disabled="sending || removingImage || historyBusy || !!providerSendNotice || (!input.trim() && !(pendingImage && !pendingImage.sent))"
           @click="send"
         >
           <svg viewBox="0 0 20 20" aria-hidden="true">
