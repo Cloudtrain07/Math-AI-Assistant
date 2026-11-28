@@ -49,8 +49,9 @@ def prepare_api_messages(
             turn_abort,
             call_recorder=call_recorder,
         )
+    covered = getattr(history_compressor, "covered_count", 0) if summary else 0
     return message_builder.to_api_messages(
-        history,
+        history[covered if isinstance(covered, int) else 0:],
         level,
         mode,
         opening_prompt=opening_prompt,

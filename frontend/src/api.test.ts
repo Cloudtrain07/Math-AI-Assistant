@@ -218,7 +218,7 @@ describe('fetchHistory（刷新恢复的契约）', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     await expect(fetchHistory()).resolves.toEqual(payload)
-    expect(fetchMock).toHaveBeenCalledWith('/api/history')
+    expect(fetchMock).toHaveBeenCalledWith('/api/history', { cache: 'no-store' })
   })
 
   it('非 2xx 时必须抛错而不是静默降级为空历史（防「界面空对话、模型旧上下文」）', async () => {

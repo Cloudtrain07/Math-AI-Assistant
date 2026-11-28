@@ -3,13 +3,27 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import StreamMessage from './components/StreamMessage.vue'
 import ReasoningTranslation from './components/ReasoningTranslation.vue'
 import ImageEditorDialog from './components/ImageEditorDialog.vue'
-import AdminPanel from './components/AdminPanel.vue'
+import ChatWorkspace from './components/ChatWorkspace.vue'
+import ConversationSidebar from './components/ConversationSidebar.vue'
+import ChatSettingsDialog from './components/ChatSettingsDialog.vue'
 import {
   TurnHttpError,
   RetrySaveError,
   attachGeneration,
   stopGeneration,
   clearConversation,
+  conversationUrl,
+  listConversations,
+  createConversation,
+  renameConversation,
+  setConversationPinned,
+  deleteConversation,
+  type ConversationInfo,
+  type ProjectInfo,
+  createProject,
+  renameProject,
+  deleteProject,
+  moveConversation,
   fetchHistory,
   fetchTurn,
   fetchMe,
@@ -128,8 +142,45 @@ const historyLoading = ref(false)
 const historyError = ref('')
 /** 恢复结果的代次：清空/登出后递增，过期恢复结果直接丢弃（不覆盖最新状态） */
 let restoreEpoch = 0
+const conversationId = ref<string | null>(null)
+const conversations = ref<ConversationInfo[]>([])
+const projects = ref<ProjectInfo[]>([])
+let creationProject: string | null = null
+const multipleConversations = computed(() => me.value?.conversation_mode === 'account')
+const conversationError = ref('')
+const conversationLoading = ref(false)
+const conversationListReady = ref(false)
+const workspace = ref<InstanceType<typeof ChatWorkspace> | null>(null)
+const settingsDialog = ref<InstanceType<typeof ChatSettingsDialog> | null>(null)
+
+function openSettings() {
+  workspace.value?.closeDrawer()
+  settingsDialog.value?.open()
+}
+const creationState = ref<'idle' | 'creating' | 'failed'>('idle')
+const creationError = ref('')
+const newConversationDisabled = computed(() =>
+  conversationLoading.value || creationState.value === 'creating' || historyLoading.value
+  || (sending.value && (!multipleConversations.value || !accepted.value)),
+)
+interface ConversationDraft {
+  text: string
+  image: PendingImage | null
+  level: string
+  mode: string
+}
+interface RemovedDraft {
+  id: string
+  title: string
+  draft: ConversationDraft
+}
+const drafts = new Map<string | null, ConversationDraft>()
+const removedDrafts = ref<RemovedDraft[]>([])
+const activeTitle = computed(() => conversations.value.find(item => item.id === conversationId.value)?.title)
+let conversationListRequest = 0
 const historyBusy = computed(() =>
-  blockSendWhileHistoryBusy(historyLoading.value, historyError.value),
+  blockSendWhileHistoryBusy(historyLoading.value, historyError.value)
+    || (multipleConversations.value && !conversationListReady.value),
 )
 const mode = ref('互动模式')
 const preset = ref<TeachingPreset | null>(null)
@@ -144,6 +195,10 @@ function setStatus(text: string, kind: StatusKind = 'info') {
 
 // ---- 待发送图片：选择/粘贴 → 编辑确认 → 缩略图 → 点击发送才上传 ----
 const pendingImage = ref<PendingImage | null>(null)
+const canRetrieveDraft = computed(() =>
+  !sending.value && !removingImage.value && !editorOpen.value
+  && !input.value.trim() && (!pendingImage.value || pendingImage.value.sent),
+)
 const removingImage = ref(false)
 const canRequestGuidance = computed(() =>
   (preset.value?.mode ?? mode.value) === '互动模式' &&
@@ -193,7 +248,7 @@ function releaseMessageImages() {
 }
 
 function previewUrl(id: string): string {
-  return `/api/history?preview_id=${encodeURIComponent(id)}`
+  return conversationUrl(`/api/history?preview_id=${encodeURIComponent(id)}`, conversationId.value)
 }
 
 async function restoreActiveImage(id: string, epoch: number) {
@@ -240,6 +295,7 @@ function onPaste(event: ClipboardEvent) {
 /** 校验并在浏览器中预解码，再进入编辑弹窗；失败给出明确提示 */
 async function acceptNewImage(file: File) {
   if (sending.value) return
+  const epoch = restoreEpoch
   if (!isSupportedImageFile(file)) {
     showComposerError('不支持的图片格式，仅支持 jpg / png / webp / bmp / gif。')
     return
@@ -254,10 +310,12 @@ async function acceptNewImage(file: File) {
     const bitmap = await decodeImage(file)
     bitmap.close()
   } catch {
+    if (epoch !== restoreEpoch) return
     showComposerError('浏览器无法解码该图片（如 HEIC 格式），请先转换为 jpg 或 png。')
     return
   }
   // 新图从零开始编辑；重新编辑则由 reEdit 带入原参数
+  if (epoch !== restoreEpoch) return
   editorSource.value = { blob: file, name: file.name }
   editorParams.value = null
   editorOpen.value = true
@@ -296,9 +354,13 @@ async function removePending() {
   if (!pendingImage.value || sending.value || removingImage.value) return
   const image = pendingImage.value
   const epoch = restoreEpoch
+  if (multipleConversations.value && !conversationId.value) {
+    discardPendingImage()
+    return
+  }
   removingImage.value = true
   try {
-    const result = await apiRemoveImage()
+    const result = await apiRemoveImage(conversationId.value)
     if (!result.ok) throw new Error(result.message || '移除图片失败，请重试。')
     if (pendingImage.value === image && epoch === restoreEpoch) discardPendingImage()
   } catch (error) {
@@ -306,7 +368,7 @@ async function removePending() {
       showComposerError(error instanceof Error ? error.message : '移除图片失败，请重试。')
     }
   } finally {
-    removingImage.value = false
+    if (epoch === restoreEpoch) removingImage.value = false
   }
 }
 
@@ -353,6 +415,9 @@ const providerSendNotice = computed(() => {
   }
   return ''
 })
+const newTurnBlocked = computed(() =>
+  historyBusy.value || creationState.value !== 'idle' || !!providerSendNotice.value,
+)
 // 深度思考开关只在服务商支持时显示（与旧界面一致）；
 // 思考强度按当前模型的档位元数据显隐（Qwen3.7、MiMo 无强度选择）
 const supportsThinking = computed(() => currentProvider.value?.supports_thinking ?? false)
@@ -373,33 +438,7 @@ watch([providerId, model], () => {
   effort.value = syncEffort(modelCapability.value, effort.value)
 })
 
-// .page 是唯一滚动容器：页头与输入卡为玻璃悬浮层，消息从其下方穿过
-const chatScroll = ref<HTMLElement | null>(null)
-/** 吸附用的页头实测高度：写入 CSS 变量供 .thinking[open] summary 的 sticky top 使用 */
-const headerEl = ref<HTMLElement | null>(null)
-let headerResize: ResizeObserver | null = null
-
-/** 把页头当前高度同步到 .page 的 --thinking-top（换行、旋转、键盘压缩都会变） */
-function syncStickyTop() {
-  const header = headerEl.value
-  const pageEl = chatScroll.value
-  if (!header || !pageEl) return
-  pageEl.style.setProperty('--thinking-top', `${header.offsetHeight}px`)
-}
-
-/** 页头在登录后才渲染：登录态变化后挂接观察器，卸载/登出时断开 */
-function attachHeaderObserver() {
-  headerResize?.disconnect()
-  headerResize = null
-  syncStickyTop()
-  const header = headerEl.value
-  if (header && typeof ResizeObserver !== 'undefined') {
-    headerResize = new ResizeObserver(syncStickyTop)
-    headerResize.observe(header)
-  }
-}
-
-watch([authChecked, me], () => void nextTick(attachHeaderObserver), { immediate: true })
+const chatScroll = computed(() => workspace.value?.reader ?? null)
 
 let stickToBottom = true
 /** 用户明显离开底部时的「回到底部」入口（流式输出不会把阅读位置拉回去） */
@@ -415,6 +454,19 @@ const followUpButton = ref<HTMLButtonElement | null>(null)
 const closeComposerButton = ref<HTMLButtonElement | null>(null)
 const composerDock = ref<HTMLElement | null>(null)
 const visualBottom = ref(0)
+const composerClearance = ref(0)
+
+watch([composerDock, mobile, hasConversation, composerVisible], ([dock, isMobile, existing, visible], _, onCleanup) => {
+  if (!dock || !isMobile || !existing || !visible) {
+    composerClearance.value = 0
+    return
+  }
+  const observer = new ResizeObserver(() => {
+    composerClearance.value = dock.offsetHeight + 12
+  })
+  observer.observe(dock)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
 const visualHeight = ref(0)
 let mobileQuery: MediaQueryList
 let lastMobileTop = 0
@@ -463,6 +515,12 @@ function resumeVisible() {
     controller.abort()
   }
 }
+function onVisibilityChange() {
+  resumeVisible()
+  if (!document.hidden && me.value && multipleConversations.value && conversationListReady.value) {
+    void refreshConversations().catch(() => {})
+  }
+}
 let elapsedTimer: ReturnType<typeof setInterval> | null = null
 
 onMounted(async () => {
@@ -473,14 +531,14 @@ onMounted(async () => {
   window.visualViewport?.addEventListener('scroll', syncMobileLayout)
   syncMobileLayout()
   window.addEventListener('paste', onPaste)
-  document.addEventListener('visibilitychange', resumeVisible)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('pageshow', resumeVisible)
   window.addEventListener('online', resumeVisible)
   await nextTick(autosizeComposer)
   me.value = await fetchMe()
   authChecked.value = true
   if (me.value) {
-    await Promise.all([loadSettings(), restoreHistory()])
+    await Promise.all([loadSettings(), initializeConversations()])
   }
 })
 
@@ -491,15 +549,14 @@ onBeforeUnmount(() => {
   window.visualViewport?.removeEventListener('scroll', syncMobileLayout)
   if (elapsedTimer !== null) clearInterval(elapsedTimer)
   window.removeEventListener('paste', onPaste)
-  document.removeEventListener('visibilitychange', resumeVisible)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('pageshow', resumeVisible)
   window.removeEventListener('online', resumeVisible)
   reconnectRequested = false
   controller?.abort()
-  headerResize?.disconnect()
-  headerResize = null
   releaseMessageImages()
   ++preferenceOperation
+  clearDrafts()
 })
 
 async function loadSettings() {
@@ -608,13 +665,276 @@ function retryProviderPreference() {
   else if (action?.kind === 'settings') void loadSettings()
 }
 
+function conversationKey() {
+  return 'maa.conversation.' + encodeURIComponent(me.value?.username ?? '')
+}
+
+function rememberConversation(id: string | null) {
+  try {
+    if (id) sessionStorage.setItem(conversationKey(), id)
+    else sessionStorage.removeItem(conversationKey())
+  } catch { /* optional storage */ }
+}
+
+async function refreshConversations() {
+  const request = ++conversationListRequest
+  const { conversations: rows, projects: nextProjects } = await listConversations()
+  if (request !== conversationListRequest || !me.value) return false
+  projects.value = nextProjects
+  applyConversationList(rows)
+  conversationListReady.value = true
+  return true
+}
+
+async function reloadConversationList() {
+  if (conversationLoading.value || creationState.value === 'creating') return
+  conversationLoading.value = true
+  conversationError.value = ''
+  try {
+    await refreshConversations()
+  } catch (error) {
+    conversationError.value = (error as Error).message
+  } finally {
+    conversationLoading.value = false
+  }
+}
+
+async function initializeConversations() {
+  if (!multipleConversations.value) return restoreHistory()
+  const epoch = restoreEpoch
+  conversationLoading.value = true
+  conversationError.value = ''
+  try {
+    if (!await refreshConversations() || epoch !== restoreEpoch) return
+    let saved: string | null = null
+    try { saved = sessionStorage.getItem(conversationKey()) } catch { /* optional storage */ }
+    const latest = conversations.value.reduce<ConversationInfo | undefined>(
+      (recent, row) => !recent || row.updated_at > recent.updated_at ? row : recent,
+      undefined,
+    )
+    const selected = conversations.value.find(row => row.id === saved) ?? latest
+    if (selected) await selectConversation(selected.id)
+    else rememberConversation(null)
+  } catch (error) {
+    if (epoch === restoreEpoch) conversationError.value = (error as Error).message
+  } finally {
+    conversationLoading.value = false
+  }
+}
+
+function clearDrafts() {
+  for (const draft of drafts.values()) {
+    if (draft.image) URL.revokeObjectURL(draft.image.editedUrl)
+  }
+  for (const { draft } of removedDrafts.value) {
+    if (draft.image) URL.revokeObjectURL(draft.image.editedUrl)
+  }
+  drafts.clear()
+  removedDrafts.value = []
+}
+
+function currentDraft(): ConversationDraft {
+  const image = pendingImage.value
+  return { text: input.value, image: image?.sent ? null : image, level: level.value, mode: mode.value }
+}
+
+function applyConversationList(rows: ConversationInfo[]) {
+  const present = new Set(rows.map(row => row.id))
+  const active = conversationId.value
+  for (const previous of conversations.value) {
+    if (present.has(previous.id) || previous.id === active) continue
+    const draft = drafts.get(previous.id)
+    drafts.delete(previous.id)
+    if (draft && (draft.text || draft.image)) removedDrafts.value.push({ ...previous, draft })
+  }
+  if (active && !present.has(active)) {
+    const draft = currentDraft()
+    if (draft.text || draft.image) {
+      removedDrafts.value.push({ id: active, title: activeTitle.value ?? '原会话', draft })
+      if (draft.image) pendingImage.value = null
+    }
+    switchView(null, false)
+    conversationError.value = '原会话已删除或不可访问。'
+  }
+  conversations.value = rows
+}
+
+function retrieveRemovedDraft(id: string) {
+  if (!canRetrieveDraft.value) return
+  const index = removedDrafts.value.findIndex(item => item.id === id)
+  if (index < 0) return
+  const [{ draft }] = removedDrafts.value.splice(index, 1)
+  input.value = draft.text
+  if (draft.image) {
+    discardPendingImage()
+    pendingImage.value = draft.image
+  }
+  if (mobile.value) toggleComposer(true)
+}
+
+function switchView(id: string | null, keepDraft = true) {
+  const previous = conversationId.value
+  ++restoreEpoch
+  if (keepDraft) {
+    const draft = currentDraft()
+    if (previous || draft.text || draft.image) drafts.set(previous, draft)
+    if (draft.image) pendingImage.value = null
+  }
+  discardPendingImage()
+  releaseMessageImages()
+  controller?.abort()
+  stopElapsedTimer()
+  controller = null
+  generationId = null
+  stopRequested = false
+  reconnectRequested = false
+  sending.value = false
+  accepted.value = false
+  activeAssistant.value = null
+  removingImage.value = false
+  preset.value = null
+  messages.value = []
+  restoreNotice.value = ''
+  historyError.value = ''
+  historyLoading.value = false
+  composerError.value = ''
+  usageText.value = ''
+  stopError.value = ''
+  editorOpen.value = false
+  editorSource.value = null
+  composerOpen.value = false
+  setStatus('')
+  conversationId.value = id
+  const draft = drafts.get(id)
+  drafts.delete(id)
+  input.value = draft?.text ?? ''
+  pendingImage.value = draft?.image ?? null
+  level.value = draft?.level ?? settings.value?.default_level ?? me.value?.level ?? '高中'
+  mode.value = draft?.mode ?? settings.value?.default_mode ?? '互动模式'
+  rememberConversation(id)
+  followLatest()
+}
+
+async function selectConversation(id: string) {
+  if (id === conversationId.value) {
+    workspace.value?.closeDrawer()
+    return
+  }
+  if (creationState.value === 'creating'
+    || (sending.value && !accepted.value)) return
+  creationState.value = 'idle'
+  creationError.value = ''
+  switchView(id)
+  workspace.value?.closeDrawer()
+  await restoreHistory()
+}
+
+function adoptConversation(row: ConversationInfo) {
+  ++conversationListRequest
+  conversations.value = [row, ...conversations.value.filter(item => item.id !== row.id)]
+  conversationId.value = row.id
+  conversationListReady.value = true
+  rememberConversation(row.id)
+}
+
+async function newConversation(projectId: string | null = null) {
+  if (conversationLoading.value || creationState.value === 'creating'
+    || (sending.value && !accepted.value)) return
+  creationProject = projectId
+  creationState.value = 'creating'
+  creationError.value = ''
+  if (conversationId.value) switchView(null)
+  workspace.value?.closeDrawer()
+  const epoch = restoreEpoch
+  try {
+    const row = await createConversation(projectId)
+    if (epoch !== restoreEpoch) return
+    adoptConversation(row)
+    creationState.value = 'idle'
+  } catch (error) {
+    if (epoch !== restoreEpoch) return
+    creationError.value = (error as Error).message
+    creationState.value = 'failed'
+  }
+}
+
+async function updateOrganization(action: () => Promise<unknown>) {
+  const username = me.value?.username
+  conversationError.value = ''
+  try {
+    await action()
+    if (username === me.value?.username) await refreshConversations()
+  } catch (error) {
+    if (username === me.value?.username) conversationError.value = (error as Error).message
+  }
+}
+
+async function addProject(name: string) {
+  const username = me.value?.username
+  const project = await createProject(name)
+  if (username !== me.value?.username) return
+  ++conversationListRequest
+  projects.value = [project, ...projects.value.filter(row => row.id !== project.id)]
+  void refreshConversations().catch(() => {})
+}
+
+function updateProjectName(project: ProjectInfo) {
+  const name = window.prompt('项目名称', project.name)?.trim()
+  if (name && name !== project.name) void updateOrganization(() => renameProject(project.id, name))
+}
+
+function removeProject(project: ProjectInfo) {
+  const count = conversations.value.filter(row => row.project_id === project.id).length
+  if (window.confirm(`删除「${project.name}」？其中的 ${count} 条会话将回到「最近」，会话记录会保留。`)) {
+    void updateOrganization(() => deleteProject(project.id))
+  }
+}
+
+async function updateTitle(row: ConversationInfo) {
+  const title = window.prompt('会话名称', row.title)?.trim()
+  if (!title || title === row.title) return
+  const username = me.value?.username
+  try {
+    await renameConversation(row.id, title)
+    if (username === me.value?.username) await refreshConversations()
+  } catch (error) {
+    if (username === me.value?.username) conversationError.value = (error as Error).message
+  }
+}
+
+async function toggleConversationPin(row: ConversationInfo) {
+  const username = me.value?.username
+  conversationError.value = ''
+  try {
+    await setConversationPinned(row.id, !row.pinned_at)
+    if (username === me.value?.username) await refreshConversations()
+  } catch (error) {
+    if (username === me.value?.username) conversationError.value = (error as Error).message
+  }
+}
+
+async function removeConversation(row: ConversationInfo) {
+  if (!window.confirm('删除「' + row.title + '」？正在生成的会话须先停止或等待结束。')) return
+  const username = me.value?.username
+  try {
+    await deleteConversation(row.id)
+    if (username !== me.value?.username) return
+    ++conversationListRequest
+    applyConversationList(conversations.value.filter(item => item.id !== row.id))
+  } catch (error) {
+    if (username === me.value?.username) conversationError.value = (error as Error).message
+  }
+}
+
 async function restoreHistory(resumeCurrent = true) {
+  const target = conversationId.value
+  if (multipleConversations.value && !target) return
   const epoch = restoreEpoch
   historyLoading.value = true
   historyError.value = ''
   try {
     releaseMessageImages()
-    const data = await fetchHistory()
+    const data = await fetchHistory(target)
     // 恢复期间发生清空/登出（restoreEpoch 递增）时，过期结果不得覆盖最新状态
     if (epoch !== restoreEpoch) return
     preset.value = data.preset ?? null
@@ -627,6 +947,7 @@ async function restoreHistory(resumeCurrent = true) {
       done: true,
       turnId: m.turn_id,
       turnStatus: m.role === 'assistant' ? m.status : undefined,
+      retrySaveTurnId: m.retry_save_available ? m.turn_id : undefined,
     }))
     for (const preview of data.image_previews ?? []) {
       const entry = messages.value[preview.index]
@@ -640,6 +961,7 @@ async function restoreHistory(resumeCurrent = true) {
     else if (data.image_preview_missing) setStatus('部分图片预览超过本次对话容量限制，刷新后无法显示。', 'warn')
     followLatest()
     await nextTick()
+    if (epoch !== restoreEpoch) return
     scrollToBottom()
     if (data.generation && epoch === restoreEpoch) {
       if (resumeCurrent) {
@@ -649,7 +971,12 @@ async function restoreHistory(resumeCurrent = true) {
         setStatus('已有另一条回答正在生成，请刷新页面查看进度。', 'warn')
       }
     }
-  } catch {
+  } catch (error) {
+    if (epoch === restoreEpoch && target && error instanceof TurnHttpError && error.status === 404) {
+      conversationError.value = '该会话已删除或不可访问，请刷新列表后选择会话。'
+      workspace.value?.revealSidebar()
+      void refreshConversations().catch(() => {})
+    }
     // 读取失败绝不能伪装成空的新对话：服务端历史仍在，此时发送会造成
     // 「界面像新对话、模型带着旧上下文」的分歧——锁定发送直到恢复或显式清空
     if (epoch !== restoreEpoch) return
@@ -668,7 +995,7 @@ async function submitLogin() {
   try {
     me.value = await apiLogin(loginName.value.trim(), loginPassword.value)
     loginPassword.value = ''
-    await Promise.all([loadSettings(), restoreHistory()])
+    await Promise.all([loadSettings(), initializeConversations()])
   } catch (err) {
     loginError.value = err instanceof Error ? err.message : '登录失败'
   } finally {
@@ -681,6 +1008,17 @@ async function doLogout() {
   controller?.abort()
   await apiLogout()
   restoreEpoch++
+  ++conversationListRequest
+  clearDrafts()
+  conversationId.value = null
+  conversations.value = []
+  projects.value = []
+  creationProject = null
+  conversationListReady.value = false
+  conversationLoading.value = false
+  creationState.value = 'idle'
+  creationError.value = ''
+  conversationError.value = ''
   me.value = null
   preset.value = null
   releaseMessageImages()
@@ -710,6 +1048,7 @@ let pinnedTop = -1
 function followLatest() {
   stickToBottom = true
   pinnedTop = -1
+  readingAnchor = null
   showJump.value = false
 }
 
@@ -743,9 +1082,49 @@ function captureThinkingAnchor(): () => void {
   })
 }
 
+let readingAnchor: { node: HTMLElement; offset: number } | null = null
+
+function trackReaderPosition(page: HTMLElement) {
+  const top = page.getBoundingClientRect().top
+  const line = top + Math.min(28, page.clientHeight / 4)
+  const node = [...page.querySelectorAll<HTMLElement>(
+    '.thinking[open] .stream-body > *, .bubble.answer .stream-body > *, .msg.user .bubble',
+  )].find(item => {
+    const rect = item.getBoundingClientRect()
+    return rect.bottom > line && rect.top < top + page.clientHeight
+  })
+  readingAnchor = node ? { node, offset: node.getBoundingClientRect().top - top } : null
+}
+
+watch(chatScroll, (page, _, onCleanup) => {
+  readingAnchor = null
+  if (!page) return
+  let width = page.clientWidth
+  let height = page.clientHeight
+  const observer = new ResizeObserver(() => {
+    const widthChanged = width !== page.clientWidth
+    if (!widthChanged && height === page.clientHeight) return
+    width = page.clientWidth
+    height = page.clientHeight
+    autosizeComposer()
+    if (stickToBottom) {
+      page.scrollTop = page.scrollHeight
+    } else if (widthChanged && readingAnchor?.node.isConnected) {
+      const { node, offset } = readingAnchor
+      page.scrollTop += node.getBoundingClientRect().top - page.getBoundingClientRect().top - offset
+    }
+    lastMobileTop = pinnedTop = page.scrollTop
+    trackReaderPosition(page)
+    refreshJumpState()
+  })
+  observer.observe(page)
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
+
 function onScroll() {
   const el = chatScroll.value
   if (!el) return
+  trackReaderPosition(el)
   if (!mobile.value) {
     followReader(el)
     return
@@ -808,13 +1187,7 @@ function onThinkingSummaryClick(event: MouseEvent) {
   // setTimeout(0) 在两种环境下都确定执行
   setTimeout(() => {
     if (details.open) return // 期间又被展开：不校正
-    // 吸附位与 CSS 的 sticky top 同口径：sticky 以滚动容器内容盒顶边为基准，
-    // 用页头的实时位置（含页内边距）+ 高度 + 8px 间距，与实测吸附位一致
-    const header = headerEl.value
-    const headerTop = header
-      ? header.getBoundingClientRect().top - pageEl.getBoundingClientRect().top
-      : 60
-    const stickyTop = headerTop + (header?.offsetHeight ?? 0) + 8
+    const stickyTop = 8
     const topAfter = details.getBoundingClientRect().top - containerTop
     const delta = collapsedScrollAdjustment({
       topBefore,
@@ -853,8 +1226,10 @@ function stopStreaming() {
   if (generationId) {
     const id = generationId
     stopError.value = ''
-    void stopGeneration(id).catch(() => {
-      if (generationId !== id) return
+    const target = conversationId.value
+    const epoch = restoreEpoch
+    void stopGeneration(id, target).catch(() => {
+      if (generationId !== id || restoreEpoch !== epoch) return
       stopRequested = false
       stopError.value = '停止请求失败，请重试。'
       if (!mobile.value) setStatus(stopError.value, 'error')
@@ -919,8 +1294,7 @@ async function runTurn(
   { preserveDraft = false } = {},
 ) {
   // 历史恢复完成前（或读取失败未处理时）禁止发送：此时界面与服务端历史不一致
-  if (sending.value || removingImage.value || historyBusy.value) return
-  if (kind === 'chat' && providerSendNotice.value) return
+  if (sending.value || removingImage.value || (kind === 'chat' && newTurnBlocked.value)) return
   const pendingUnsent = kind === 'chat' && pendingImage.value && !pendingImage.value.sent
   if (kind === 'chat' && !text && !pendingUnsent) return
   // 请求开始前验证覆盖值：无效时不进入发送流程、不清空输入草稿
@@ -930,6 +1304,9 @@ async function runTurn(
     return
   }
   const requestSettings = currentTurnSettings(limits)
+  const epoch = restoreEpoch
+  const current = () => epoch === restoreEpoch
+  let target = conversationId.value
   composerError.value = ''
   stopError.value = ''
   accepted.value = false
@@ -957,7 +1334,7 @@ async function runTurn(
     messages.value.push(assistant)
     assistantShown = true
     // 不在此处重新声明跟随：若用户在请求往返期间已向上阅读，首包到达时不应把他拉回底部
-    void nextTick(scrollToBottom)
+    void nextTick(() => { if (current()) scrollToBottom() })
   }
   sending.value = true
   if (!mobile.value) followLatest()
@@ -970,6 +1347,22 @@ async function runTurn(
   // 图片在点击发送后才上传：选择、编辑、预览阶段不发生任何网络传输；
   // 上传阶段可停止（中止后不发聊天请求），失败保留待发送图片供重试
   let imageId: string | null = null
+  if (kind === 'chat' && multipleConversations.value && !target) {
+    try {
+      const row = await createConversation()
+      if (!current()) return
+      adoptConversation(row)
+      target = row.id
+    } catch (error) {
+      if (!current()) return
+      sending.value = false
+      activeAssistant.value = null
+      stopElapsedTimer()
+      controller = null
+      showComposerError((error as Error).message)
+      return
+    }
+  }
   if (kind === 'chat' && pendingUnsent && pendingImage.value) {
     const uploadSignal = controller.signal
     try {
@@ -977,9 +1370,12 @@ async function runTurn(
         pendingImage.value.editedBlob,
         'edited.jpg',
         uploadSignal,
+        target,
       )
+      if (!current()) return
       imageId = uploaded.image_id
     } catch (err) {
+      if (!current()) return
       sending.value = false
       activeAssistant.value = null
       stopElapsedTimer()
@@ -996,12 +1392,13 @@ async function runTurn(
   generationId = resumeId || Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('')
   let turnId = resumeId || generationId
   const onDelta = (d: { answer: string; reasoning: string }) => {
+    if (!current()) return
     if (firstDeltaAt === null && (d.answer || d.reasoning)) {
       firstDeltaAt = performance.now()
     }
     assistant.content += d.answer
     assistant.reasoning += d.reasoning
-    void nextTick(scrollToBottom)
+    void nextTick(() => { if (current()) scrollToBottom() })
   }
 
   let reconcileHistory = false
@@ -1010,8 +1407,10 @@ async function runTurn(
     const handlers = {
       signal: controller.signal,
       generationId,
+      conversationId: target,
       imageId,
       onStart: (payload: StartPayload) => {
+        if (!current()) return
         turnId = payload.turn_id || turnId
         assistant.turnId = turnId
         assistant.turnStatus = 'running'
@@ -1019,6 +1418,7 @@ async function runTurn(
         accepted.value = true
         if (payload.preset) preset.value = payload.preset
         if (!assistantShown) {
+          if (target && multipleConversations.value) void refreshConversations().catch(() => {})
           accepted.value = true
           if (kind === 'chat') {
             if (!preserveDraft) input.value = ''
@@ -1048,13 +1448,14 @@ async function runTurn(
         }
       },
       onDelta,
-      onUsage: (tokens: number) => { liveTokens.value = tokens },
+      onUsage: (tokens: number) => { if (current()) liveTokens.value = tokens },
     }
     let result
     try {
       result = kind === 'chat' ? await streamChat(text, requestSettings, handlers)
         : await attachGeneration(generationId, handlers)
     } catch (err) {
+      if (!current()) return
       if (err instanceof TurnHttpError && err.status !== 404) throw err
       if (controller.signal.aborted) {
         if (!reconnectRequested) throw err
@@ -1064,6 +1465,7 @@ async function runTurn(
       }
       // A lost response can follow an accepted start. Keep trying the same id.
       for (;;) {
+        if (!current()) return
         if (controller.signal.aborted) {
           if (!reconnectRequested) throw err
           reconnectRequested = false
@@ -1072,10 +1474,12 @@ async function runTurn(
         }
         try {
           if (err instanceof TurnHttpError && err.status === 404) throw err
-          if (stopRequested) await stopGeneration(generationId)
+          if (stopRequested) await stopGeneration(generationId, target)
+          if (!current()) return
           result = await attachGeneration(generationId, handlers)
           break
         } catch (retryError) {
+          if (!current()) return
           if (controller.signal.aborted) {
             if (!reconnectRequested) throw retryError
             reconnectRequested = false
@@ -1088,6 +1492,7 @@ async function runTurn(
         }
       }
     }
+    if (!current()) return
     if (result.kind === 'rejected') {
       // 被拒：移除占位的助手气泡（如有），保留提示文字；待发送图片保留供重试
       if (assistantShown && !stopRequested) {
@@ -1115,17 +1520,21 @@ async function runTurn(
       // 普通发送后按核心的图片状态同步缩略图：保留（标记已发送）或被消费/丢弃
       if (!d.image_kept) discardPendingImage()
       else if (pendingImage.value) pendingImage.value.sent = true
-      await nextTick(scrollToBottom)
+      await nextTick(() => { if (current()) scrollToBottom() })
     }
   } catch (err) {
+    if (!current()) return
     if (err instanceof TurnHttpError && err.status === 404) {
       try {
-        let saved = await fetchTurn(turnId)
+        let saved = await fetchTurn(turnId, target)
+        if (!current()) return
         while (saved.status === 'running') {
           setStatus('正在等待原回答保存…', 'warn')
           await new Promise(resolve => setTimeout(resolve, 2000))
           if (controller?.signal.aborted && !reconnectRequested) throw new Error('已停止恢复回答。')
-          saved = await fetchTurn(turnId)
+          if (!current()) return
+          saved = await fetchTurn(turnId, target)
+          if (!current()) return
         }
         const userMessage = saved.messages.find(m => m.role === 'user')
         const answerMessage = saved.messages.find(m => m.role === 'assistant')
@@ -1142,6 +1551,7 @@ async function runTurn(
           setStatus(saved.status === 'interrupted' ? interruptedNotice : saved.status === 'completed' ? '已恢复保存的回答。' : '已恢复本轮记录。', saved.status === 'interrupted' ? 'warn' : 'info')
         } else reconcileHistory = true
       } catch (lookupError) {
+        if (!current()) return
         assistant.done = true
         setStatus(lookupError instanceof Error ? lookupError.message : '读取回答失败，请重试。', 'error')
       }
@@ -1157,16 +1567,17 @@ async function runTurn(
       }
     }
   } finally {
-    stopElapsedTimer()
-    sending.value = false
-    activeAssistant.value = null
-    accepted.value = false
-    controller = null
-    generationId = null
-    // 收尾时状态行/用量行会改变内容高度：布局完成后再核对一次按钮显隐
-    void nextTick(refreshJumpState)
+    if (current()) {
+      stopElapsedTimer()
+      sending.value = false
+      activeAssistant.value = null
+      accepted.value = false
+      controller = null
+      generationId = null
+      void nextTick(refreshJumpState)
+    }
   }
-  if (reconcileHistory && me.value) {
+  if (current() && reconcileHistory && me.value) {
     await restoreHistory(false)
   }
 }
@@ -1178,7 +1589,7 @@ async function retryMessageSave(msg: ChatEntry) {
   msg.retryingSave = true
   msg.retrySaveMessage = ''
   try {
-    await retrySave(turnId)
+    await retrySave(turnId, conversationId.value)
     if (epoch !== restoreEpoch || !messages.value.includes(msg)) return
     msg.retrySaveTurnId = undefined
     msg.retrySaveMessage = '已保存到聊天记录。'
@@ -1214,6 +1625,7 @@ function onComposerKey(event: KeyboardEvent) {
 // ---- 新对话（二次确认，与现有界面一致） ----
 
 async function onClearClick() {
+  if (multipleConversations.value) return newConversation()
   if (sending.value) return
   if (!clearArmed.value) {
     clearArmed.value = true
@@ -1230,6 +1642,7 @@ async function onClearClick() {
   const result = await clearConversation()
   if (epoch !== restoreEpoch) return
   if (result.ok) {
+    workspace.value?.closeDrawer()
     historyLoading.value = true
     const username = me.value?.username
     const defaults = username ? await fetchSettings(username).catch(() => null) : null
@@ -1257,14 +1670,15 @@ async function onClearClick() {
 </script>
 
 <template>
-  <div
-    ref="chatScroll"
-    class="page"
+  <div class="app-shell"
     :class="{ 'mobile-conversation': mobile && hasConversation }"
-    :style="{ '--visible-bottom': visualBottom + 'px', '--visible-height': visualHeight + 'px' }"
-    @scroll="onScroll"
-  >
-    <template v-if="authChecked && !me">
+    :style="{
+      '--visible-bottom': visualBottom + 'px',
+      '--visible-height': visualHeight + 'px',
+      '--workspace-height': mobile && visualHeight ? visualHeight + 'px' : '100dvh',
+      '--composer-clearance': composerClearance + 'px',
+    }">
+    <div v-if="authChecked && !me" class="login-page">
       <form class="login" @submit.prevent="submitLogin">
         <span class="mark large" aria-hidden="true">∑</span>
         <h1>数学学习 AI 助手</h1>
@@ -1288,39 +1702,25 @@ async function onClearClick() {
         <p v-if="loginError" class="error">{{ loginError }}</p>
         <p class="foot">仅限授权用户访问 · 登录即记录用量</p>
       </form>
-    </template>
+    </div>
 
-    <template v-else-if="me">
-      <header ref="headerEl" class="header">
-        <div class="brand">
-          <span class="mark" aria-hidden="true">∑</span>
-          <h1>数学学习 AI 助手</h1>
-        </div>
-        <div class="user-bar">
-          <span class="user-chip">
-            <svg viewBox="0 0 20 20" aria-hidden="true">
-              <circle cx="10" cy="7" r="3" />
-              <path d="M4 16.5c1.2-2.8 3.4-4 6-4s4.8 1.2 6 4" />
-            </svg>
-            <span class="chip-name">{{ me.display_name }}</span>
-          </span>
-          <div class="user-actions">
-            <button class="btn ghost" :class="{ armed: clearArmed }" :disabled="sending || historyLoading" @click="onClearClick">
-              <svg viewBox="0 0 20 20" aria-hidden="true">
-                <circle cx="10" cy="10" r="7.2" />
-                <path d="M10 6.6v6.8M6.6 10h6.8" />
-              </svg>
-              {{ clearArmed ? '再点一次确认清空' : '新对话' }}
-            </button>
-            <button class="btn ghost" :disabled="sending" @click="doLogout">
-              <svg viewBox="0 0 20 20" aria-hidden="true">
-                <path d="M8 4H5.5A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8M12.5 6.8 15.7 10l-3.2 3.2M15.5 10H7.8" />
-              </svg>
-              退出
-            </button>
-          </div>
-        </div>
-      </header>
+    <ChatWorkspace v-else-if="me" ref="workspace" :mobile="mobile"
+      :title="activeTitle || (multipleConversations ? '新对话' : '数学学习 AI 助手')"
+      :new-disabled="newConversationDisabled" :clear-armed="!multipleConversations && clearArmed"
+      @new="onClearClick" @scroll="onScroll">
+      <template #sidebar="{ close }">
+        <ConversationSidebar
+          :rows="conversations" :projects="projects" :add-project="addProject" :active-id="conversationId" :account="me.display_name"
+          :multiple="multipleConversations" :busy="conversationLoading || creationState === 'creating'"
+          :ready="conversationListReady" :selection-disabled="creationState === 'creating' || (sending && !accepted)"
+          :new-disabled="newConversationDisabled"
+          :logout-disabled="sending" :clear-armed="clearArmed" :error="conversationError" :mobile="mobile"
+          @close="close" @new="onClearClick" @select="selectConversation" @rename="updateTitle"
+          @rename-project="updateProjectName" @delete-project="removeProject"
+          @new-in-project="newConversation" @move="(id, projectId) => updateOrganization(() => moveConversation(id, projectId))"
+          @delete="removeConversation" @pin="toggleConversationPin" @refresh="reloadConversationList" @settings="openSettings" @logout="doLogout"
+        />
+      </template>
 
       <p v-if="restoreNotice" class="notice">
         <svg viewBox="0 0 20 20" aria-hidden="true">
@@ -1330,97 +1730,17 @@ async function onClearClick() {
         {{ restoreNotice }}
       </p>
 
-      <details class="panel">
-        <summary>
-          <svg viewBox="0 0 20 20" aria-hidden="true">
-            <circle cx="10" cy="10" r="2.7" />
-            <path
-              d="M10 3v2M10 15v2M3 10h2M15 10h2M5 5l1.4 1.4M13.6 13.6 15 15M15 5l-1.4 1.4M6.4 13.6 5 15"
-            />
-          </svg>
-          设置
-          <span class="summary-hint">服务商 · 模型 · 思考</span>
-        </summary>
-        <div class="panel-grid">
-          <label>
-            服务商
-            <select
-              :value="providerId ?? ''"
-              :disabled="sending || !settings || providerInitializing
-                || settings.account_provider_preference?.available_provider_ids.length === 0"
-              @change="changeProvider"
-            >
-              <option v-if="providerId === null" value="" disabled>请选择服务商</option>
-              <option v-for="p in settings?.providers ?? []" :key="p.id" :value="p.id">
-                {{ p.name }}
-              </option>
-            </select>
-            <span v-if="failedPreference" role="status">偏好未同步</span>
-            <button v-if="failedPreference" type="button" @click.prevent="retryProviderPreference">
-              重试
-            </button>
-          </label>
-          <label>
-            模型
-            <select v-model="model" :disabled="sending || !currentProvider">
-              <option v-for="m in currentProvider?.models ?? []" :key="m" :value="m">
-                {{ m }}
-              </option>
-            </select>
-          </label>
-          <template v-if="supportsThinking">
-            <label class="checkbox">
-              <input v-model="thinking" type="checkbox" :disabled="sending" />
-              深度思考模式（更严谨，稍慢）
-            </label>
-            <label v-if="effortLevels.length > 0">
-              思考强度
-              <select v-model="effort" :disabled="sending">
-                <option v-for="l in effortLevels" :key="l" :value="l">{{ l }}</option>
-              </select>
-            </label>
-          </template>
-          <label>
-            最大输出 token
-            <input
-              v-model="maxOutputTokensInput"
-              class="num-input"
-              type="number"
-              inputmode="numeric"
-              :min="OUTPUT_TOKENS_BOUNDS.min"
-              :max="OUTPUT_TOKENS_BOUNDS.max"
-              step="1"
-              :placeholder="`留空=${settings?.default_max_output_tokens ?? 30000}`"
-              :disabled="sending"
-            />
-          </label>
-          <label>
-            最大等待时间（秒）
-            <input
-              v-model="maxWaitSecondsInput"
-              class="num-input"
-              type="number"
-              inputmode="numeric"
-              :min="WAIT_SECONDS_BOUNDS.min"
-              :max="WAIT_SECONDS_BOUNDS.max"
-              step="1"
-              :placeholder="`留空=${settings?.default_max_wait_seconds ?? 600}`"
-              :disabled="sending"
-            />
-          </label>
-          <p class="panel-hint">
-            两项留空沿用服务器配置，填写后用于接下来的发送，刷新后复位。最大输出 token 可填 {{ OUTPUT_TOKENS_BOUNDS.min }}–{{ OUTPUT_TOKENS_BOUNDS.max }}。
-          </p>
-          <label class="thinking-translation-setting">
-            <span><input type="checkbox" :checked="autoTranslateThinking" @change="setThinkingTranslation" /> 自动翻译思考</span>
-            <small>展开的思考文字片段会发送至 {{ settings?.reasoning_translation?.service ?? 'Bing 翻译（Microsoft Edge）' }}，翻译为简体中文。</small>
-          </label>
-        </div>
-      </details>
-
-      <!-- 管理区域：仅本机直连的登录用户挂载（local_admin 由后端判定），
-           默认折叠、首次展开才请求统计，远程用户不加载管理数据 -->
-      <AdminPanel v-if="me.local_admin" />
+      <p v-if="creationState === 'creating'" class="notice" role="status">正在创建新对话。可以先编辑待发内容。</p>
+      <div v-else-if="creationState === 'failed'" class="notice" role="alert">
+        新建对话失败：{{ creationError }}
+        <button class="btn ghost" type="button" @click="newConversation(creationProject)">重试新建</button>
+      </div>
+      <div v-for="item in removedDrafts" :key="item.id" class="notice">
+        已保留「{{ item.title }}」的待发内容。
+        <button class="btn ghost" type="button" :disabled="!canRetrieveDraft" @click="retrieveRemovedDraft(item.id)">
+          取回待发内容
+        </button>
+      </div>
 
       <main class="chat">
         <div v-if="historyLoading" class="placeholder">
@@ -1535,6 +1855,17 @@ async function onClearClick() {
       </section>
       <section v-if="usageText" class="usage">{{ usageText }}</section>
 
+      <div v-if="mobile && hasConversation" class="reader-clearance" aria-hidden="true"></div>
+
+      <template #composer>
+      <div class="composer-frame">
+        <!-- 回到底部：只在明显离开底部时出现，浮在输入卡上方，不改用新的滚动容器 -->
+        <button v-if="!mobile && showJump" class="jump-bottom" type="button" @click="jumpToBottom">
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M10 4.2v9.6M6.2 10.6 10 14.4l3.8-3.8" />
+          </svg>
+          回到底部
+        </button>
       <button
         v-if="mobile && hasConversation && !composerVisible"
         ref="followUpButton"
@@ -1562,7 +1893,8 @@ async function onClearClick() {
         >收起</button>
       </div>
       <p v-if="providerSendNotice && !sending" class="turn-error composer-error" role="status">{{ providerSendNotice }}</p>
-      <p v-if="mobile && composerError" class="turn-error composer-error" role="alert">{{ composerError }}</p>
+      <p v-if="composerError" class="turn-error composer-error" role="alert">{{ composerError }}</p>
+      <p v-if="stopError && sending && (!mobile || !accepted)" class="turn-error composer-error" role="alert">{{ stopError }}</p>
       <div v-if="!preset && !historyBusy && !restoreNotice" class="teaching-setup">
         <p v-if="hasConversation">为当前对话选择学段和模式</p>
         <label>
@@ -1600,8 +1932,8 @@ async function onClearClick() {
       </div>
 
       <div v-if="canRequestGuidance" class="guidance-actions">
-        <button class="chip" type="button" :disabled="sending || removingImage || historyBusy || !!providerSendNotice" @click="requestGuidance('只提示一步')">只提示一步</button>
-        <button class="chip" type="button" :disabled="sending || removingImage || historyBusy || !!providerSendNotice" @click="requestGuidance('看完整解答')">看完整解答</button>
+        <button class="chip" type="button" :disabled="sending || removingImage || newTurnBlocked" @click="requestGuidance('只提示一步')">只提示一步</button>
+        <button class="chip" type="button" :disabled="sending || removingImage || newTurnBlocked" @click="requestGuidance('看完整解答')">看完整解答</button>
       </div>
       <div v-if="sending && activeAssistant && (!mobile || !accepted)" class="live-stats" role="status">
         <template v-if="firstDeltaAt === null">等待模型响应 · 已用时 {{ elapsedSeconds }} 秒</template>
@@ -1648,7 +1980,7 @@ async function onClearClick() {
         <button
           v-else
           class="btn primary send"
-          :disabled="sending || removingImage || historyBusy || !!providerSendNotice || (!input.trim() && !(pendingImage && !pendingImage.sent))"
+          :disabled="sending || removingImage || newTurnBlocked || (!input.trim() && !(pendingImage && !pendingImage.sent))"
           @click="send"
         >
           <svg viewBox="0 0 20 20" aria-hidden="true">
@@ -1657,16 +1989,22 @@ async function onClearClick() {
           </svg>
           发送
         </button>
-        <!-- 回到底部：只在明显离开底部时出现，浮在输入卡上方，不改用新的滚动容器 -->
-        <button v-if="!mobile && showJump" class="jump-bottom" type="button" @click="jumpToBottom">
-          <svg viewBox="0 0 20 20" aria-hidden="true">
-            <path d="M10 4.2v9.6M6.2 10.6 10 14.4l3.8-3.8" />
-          </svg>
-          回到底部
-        </button>
       </footer>
       </div>
 
+      </div>
+      </template>
+    </ChatWorkspace>
+    <template v-if="me">
+      <ChatSettingsDialog
+        ref="settingsDialog" v-model:model="model" v-model:thinking="thinking" v-model:effort="effort"
+        v-model:max-output-tokens-input="maxOutputTokensInput" v-model:max-wait-seconds-input="maxWaitSecondsInput"
+        :settings="settings" :provider-id="providerId" :provider-initializing="providerInitializing"
+        :failed-preference="!!failedPreference" :sending="sending" :models="currentProvider?.models"
+        :supports-thinking="supportsThinking" :effort-levels="effortLevels"
+        :auto-translate-thinking="autoTranslateThinking" :admin="!!me.local_admin"
+        @provider="changeProvider" @retry="retryProviderPreference" @translation="setThinkingTranslation"
+      />
       <ImageEditorDialog
         :open="editorOpen"
         :source="editorSource"
@@ -1679,17 +2017,7 @@ async function onClearClick() {
 </template>
 
 <style scoped>
-/* ===== 页面框架：唯一滚动容器；单栏内容流，页头不加卡片（与设计预览一致） ===== */
-.page {
-  width: min(780px, 100%);
-  margin: 0 auto;
-  height: 100dvh;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  padding: 12px 14px 0;
-  scrollbar-gutter: stable;
-}
+.login-page { min-height: 100dvh; display: flex; }
 
 /* ===== 通用控件 ===== */
 .btn {
@@ -1834,75 +2162,6 @@ select {
   font-size: 1.5rem;
 }
 
-/* ===== 页头：与页面同色，仅一条细底线，不加卡片 ===== */
-.header {
-  position: sticky;
-  top: 0;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  padding: 10px 2px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--line-soft);
-}
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.brand h1 {
-  font-size: 1.08rem;
-  margin: 0;
-  font-weight: 650;
-  letter-spacing: 0.01em;
-}
-.user-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 0.88rem;
-  color: var(--ink-2);
-}
-.user-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 11px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  color: var(--ink-2);
-  font-size: 0.84rem;
-  background: transparent;
-}
-.user-chip svg {
-  width: 14px;
-  height: 14px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  flex-shrink: 0;
-}
-/* 用户名过长时省略，不推着页头按钮换行或溢出 */
-.chip-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-/* 页头操作按钮成组：桌面端与原样一致，手机端整组换到独立一行 */
-.user-actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
 /* ===== 恢复提示：弱化警示条 ===== */
 .notice {
   display: flex;
@@ -1970,103 +2229,13 @@ select {
   font-variant-numeric: tabular-nums;
 }
 
-/* ===== 折叠面板（设置）：稍亮表面 + 细边框 ===== */
-.panel {
-  border: 1px solid var(--line);
-  border-radius: var(--radius-card);
-  margin-top: 12px;
-  font-size: 0.88rem;
-  background: var(--surface);
-  box-shadow: var(--shadow-card);
-}
-.panel summary {
-  cursor: pointer;
-  user-select: none;
-  padding: 9px 14px;
-  color: var(--ink-2);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  list-style: none;
-  border-radius: var(--radius-card);
-}
-.panel summary::-webkit-details-marker {
-  display: none;
-}
-.panel summary::after {
-  content: '';
-  margin-left: auto;
-  width: 8px;
-  height: 8px;
-  border-right: 1.6px solid var(--ink-3);
-  border-bottom: 1.6px solid var(--ink-3);
-  transform: rotate(45deg);
-  transition: transform 0.15s;
-}
-.panel[open] summary::after {
-  transform: rotate(225deg);
-}
-.panel summary svg {
-  width: 15px;
-  height: 15px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.6;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.panel summary:hover {
-  color: var(--ink);
-  background: var(--surface-2);
-}
-.summary-hint {
-  color: var(--ink-3);
-  font-size: 0.78rem;
-}
-.panel-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 18px;
-  padding: 6px 14px 14px;
-}
-.panel-grid label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  color: var(--ink-2);
-  font-size: 0.84rem;
-}
-.panel-grid label.checkbox {
-  flex-direction: row;
-  align-items: center;
-  gap: 7px;
-  color: var(--ink);
-  padding-top: 18px;
-}
-.panel-grid input[type='checkbox'] {
-  width: 16px;
-  height: 16px;
-  accent-color: var(--accent);
-}
-.panel-grid input[type='number'].num-input {
-  width: 150px;
-  font-variant-numeric: tabular-nums;
-}
-.panel-hint {
-  flex-basis: 100%;
-  margin: 2px 0 0;
-  color: var(--ink-3);
-  font-size: 0.78rem;
-}
-.thinking-translation-setting { grid-column: 1 / -1; min-width: 0; }
-.thinking-translation-setting small { color: var(--ink-2); }
-
 /* ===== 聊天区：回答直接呈现在页面背景上，无卡片 ===== */
 .chat {
   display: flex;
   flex-direction: column;
   gap: 22px;
-  padding: 20px 2px;
+  padding: 20px 0;
+  min-width: 0;
 }
 .placeholder {
   margin: 48px auto 0;
@@ -2082,6 +2251,7 @@ select {
   font-size: 0.9rem;
 }
 .msg {
+  min-width: 0;
   display: flex;
 }
 .msg.user {
@@ -2092,6 +2262,7 @@ select {
   color: var(--ink);
   border-radius: 16px 16px 4px 16px;
   padding: 9px 14px;
+  min-width: 0;
   max-width: 78%;
   white-space: pre-wrap;
   overflow-wrap: break-word;
@@ -2186,13 +2357,10 @@ select {
 .thinking summary:hover {
   color: var(--ink);
 }
-/* 展开的思考区：标题吸附在页头下方，只跟随到本思考区末尾（sticky 的包含块
-   就是 details 自身，到块底自然随区滚出）。top 用实测页头高度（App 脚本把
-   offsetHeight 写入 .page 的 --thinking-top），+8px 与折叠校正的吸附位同口径；
-   实底背景遮挡从下方滚过的正文，z-index 低于页头的 20 */
+/* 思考标题在自己的回答范围内吸附。 */
 .thinking[open] > summary {
   position: sticky;
-  top: calc(var(--thinking-top, 64px) + 8px);
+  top: 8px;
   z-index: 15;
   background: var(--bg);
   padding: 6px 0;
@@ -2339,7 +2507,13 @@ select {
   align-items: center;
   gap: 8px;
 }
-.composer-dock { position: sticky; bottom: 0; z-index: 20; background: var(--surface); }
+.composer-dock {
+  max-height: 48dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-block: 4px max(8px, env(safe-area-inset-bottom, 0px));
+}
+.turn-error { color: var(--danger); overflow-wrap: anywhere; }
 .guidance-actions { display: flex; flex-wrap: wrap; gap: 6px; padding-top: 6px; }
 .guidance-actions .chip { min-height: 32px; }
 .guidance-actions + .composer { margin-top: 6px; }
@@ -2352,7 +2526,7 @@ select {
   gap: 8px;
   align-items: center;
   padding: 8px 10px;
-  margin: 18px 0 14px;
+  margin: 6px 0 0;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: var(--radius-card);
@@ -2393,7 +2567,7 @@ select {
   height: 15px;
 }
 
-/* 回到底部：跟随输入卡这一悬浮层，贴在它上方右侧，不覆盖输入区 */
+.composer-frame { position: relative; }
 .jump-bottom {
   position: absolute;
   right: 10px;
@@ -2498,37 +2672,10 @@ select {
 
 /* ===== 手机视口 ===== */
 @media (max-width: 560px) {
-  .page {
+  .app-shell {
     --dock-bottom: calc(var(--visible-bottom, 0px) + max(8px, env(safe-area-inset-bottom, 0px)));
-    padding: calc(8px + env(safe-area-inset-top, 0px)) 8px
-      calc(8px + env(safe-area-inset-bottom, 0px));
   }
-  .header,
   .thinking[open] > summary { position: static; }
-  .header {
-    padding: 8px 2px;
-  }
-  .brand h1 {
-    font-size: 1rem;
-  }
-  .user-bar {
-    width: 100%;
-    justify-content: flex-start;
-    /* 窄屏页头换行而非横向溢出 */
-    flex-wrap: wrap;
-    row-gap: 6px;
-  }
-  .user-chip {
-    min-width: 0;
-    max-width: 100%;
-  }
-  /* 页头操作整组另起一行 */
-  .user-actions {
-    width: 100%;
-    gap: 10px;
-  }
-  /* 拇指可点区域：页头次级按钮与模式选择都抬高到 40px */
-  .user-actions .btn,
   .msg.user .bubble,
   .msg.assistant .bubble.answer {
     max-width: 94%;
@@ -2540,7 +2687,7 @@ select {
     /* 内容不足一屏时也把输入区顶到屏幕底部，避免下方留出大片空白 */
     flex: 1;
     gap: 16px;
-    padding: 14px 2px;
+    padding: 14px 0;
   }
   .desktop-control { display: none; }
   .msg-actions { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -2573,9 +2720,11 @@ select {
     background: var(--surface);
     box-shadow: var(--shadow-card);
   }
-  .composer-dock { bottom: var(--dock-bottom); }
+  .reader-clearance { height: max(48px, var(--composer-clearance, 0px)); }
   .mobile-conversation .composer-dock {
     position: fixed;
+    z-index: 20;
+    background: var(--surface);
     left: max(8px, env(safe-area-inset-left, 0px));
     right: max(8px, env(safe-area-inset-right, 0px));
     bottom: var(--dock-bottom);
@@ -2628,13 +2777,6 @@ select {
 
 /* 软键盘占用半屏（布局视口随之变矮）：压缩悬浮层留白与输入增高上限，保住正文可读高度 */
 @media (max-width: 560px) and (max-height: 560px) {
-  .page {
-    padding-top: calc(4px + env(safe-area-inset-top, 0px));
-    padding-bottom: calc(4px + env(safe-area-inset-bottom, 0px));
-  }
-  .header {
-    padding: 4px 2px;
-  }
   .chat {
     padding: 8px 2px;
   }
@@ -2644,11 +2786,6 @@ select {
   }
   .composer .composer-input {
     max-height: 88px;
-  }
-}
-@media (max-width: 560px) {
-  .mobile-conversation {
-    padding-bottom: calc(48px + env(safe-area-inset-bottom, 0px));
   }
 }
 </style>

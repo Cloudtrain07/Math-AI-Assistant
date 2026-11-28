@@ -1,10 +1,12 @@
-"""Per-account default conversation persisted transactionally in MySQL."""
+"""Persist conversations and their contents transactionally in MySQL."""
 
 from __future__ import annotations
 
 import datetime
 import json
 import uuid
+
+from core.db.errors import DatabaseError
 
 
 def _json(value):
@@ -15,11 +17,162 @@ def _uuid():
     return str(uuid.uuid4())
 
 
+class ConversationNotFound(DatabaseError):
+    pass
+
+
+class ProjectPinConflict(DatabaseError):
+    pass
+
+
 class DbChatStore:
-    def __init__(self, db):
+    def __init__(self, db, conversation_id=None):
         self._db = db
+        self.conversation_id = conversation_id
+
+    def scoped(self, conversation_id):
+        return DbChatStore(self._db, conversation_id)
+
+    @staticmethod
+    def _list_conversations(cur, username):
+        cur.execute(
+            "SELECT id,title,updated_at,pinned_at,project_id FROM chat_conversations WHERE username=%s"
+            " ORDER BY pinned_at DESC,updated_at DESC,id DESC",
+            (username,),
+        )
+        return list(cur.fetchall())
+
+    def list(self, username):
+        with self._db.transaction() as cur:
+            return self._list_conversations(cur, username)
+
+    def list_with_projects(self, username):
+        with self._db.transaction() as cur:
+            cur.execute(
+                "SELECT id,name FROM chat_projects WHERE username=%s ORDER BY created_at DESC,id DESC",
+                (username,),
+            )
+            projects = list(cur.fetchall())
+            return self._list_conversations(cur, username), projects
+
+    @staticmethod
+    def _lock_project(cur, username, project_id):
+        cur.execute("SELECT id FROM chat_projects WHERE username=%s AND id=%s FOR UPDATE", (username, project_id))
+        return cur.fetchone()
+
+    def create_project(self, username, name):
+        project_id = _uuid()
+        self._db.execute("INSERT INTO chat_projects (id,username,name) VALUES (%s,%s,%s)", (project_id, username, name))
+        return {"id": project_id, "name": name}
+
+    def rename_project(self, username, project_id, name):
+        with self._db.transaction() as cur:
+            if not self._lock_project(cur, username, project_id):
+                return None
+            cur.execute("UPDATE chat_projects SET name=%s WHERE id=%s", (name, project_id))
+            return {"id": project_id, "name": name}
+
+    def delete_project(self, username, project_id):
+        return bool(self._db.execute("DELETE FROM chat_projects WHERE username=%s AND id=%s", (username, project_id)))
+
+    def move(self, username, project_id):
+        with self._db.transaction() as cur:
+            if project_id is not None and not self._lock_project(cur, username, project_id):
+                return None
+            row = self._lock(cur, username)
+            if row is None:
+                return None
+            cur.execute(
+                "UPDATE chat_conversations SET project_id=%s,pinned_at=IF(%s IS NULL,pinned_at,NULL) WHERE id=%s",
+                (project_id, project_id, row["id"]),
+            )
+            return self._read_summary(cur, row["id"])
+
+    def get(self, username):
+        return self._db.query_one(
+            "SELECT id,title,updated_at,pinned_at,project_id FROM chat_conversations WHERE username=%s AND id=%s",
+            (username, self.conversation_id),
+        )
+
+    def create(self, username, project_id=None):
+        cid = _uuid()
+        title = "新对话"
+        with self._db.transaction() as cur:
+            if project_id is not None and not self._lock_project(cur, username, project_id):
+                return None
+            cur.execute(
+                "INSERT INTO chat_conversations (id,username,epoch,slot,preset,stage_state,title,auto_title_pending,project_id)"
+                " VALUES (%s,%s,%s,%s,'null','{}',%s,1,%s)",
+                (cid, username, _uuid(), cid.replace("-", ""), title, project_id),
+            )
+            return self._read_summary(cur, cid)
+
+    @staticmethod
+    def _read_summary(cur, cid):
+        cur.execute("SELECT id,title,updated_at,pinned_at,project_id FROM chat_conversations WHERE id=%s", (cid,))
+        return cur.fetchone()
+
+    def rename(self, username, title):
+        with self._db.transaction() as cur:
+            row = self._lock(cur, username)
+            if row is None:
+                return None
+            cur.execute(
+                "UPDATE chat_conversations SET title=%s,auto_title_pending=0,updated_at=UTC_TIMESTAMP(6) WHERE id=%s",
+                (title, row["id"]),
+            )
+            return self._read_summary(cur, row["id"])
+
+    def set_pinned(self, username, pinned):
+        with self._db.transaction() as cur:
+            row = self._lock(cur, username)
+            if row is None:
+                return None
+            if pinned and row["project_id"] is not None:
+                raise ProjectPinConflict("请先把会话移回「最近」再置顶。")
+            cur.execute(
+                "UPDATE chat_conversations SET pinned_at="
+                "CASE WHEN %s THEN COALESCE(pinned_at,UTC_TIMESTAMP(6)) ELSE NULL END WHERE id=%s",
+                (pinned, row["id"]),
+            )
+            return self._read_summary(cur, row["id"])
+
+    def delete(self, username):
+        with self._db.transaction() as cur:
+            row = self._lock(cur, username)
+            if row is None:
+                return False
+            self._delete_contents(cur, row["id"])
+            cur.execute("DELETE FROM chat_conversations WHERE id=%s", (row["id"],))
+            return True
+
+    @staticmethod
+    def _delete_contents(cur, cid):
+        cur.execute("DELETE FROM chat_messages WHERE conversation_id=%s", (cid,))
+        cur.execute("DELETE FROM chat_active_images WHERE conversation_id=%s", (cid,))
+        cur.execute("DELETE FROM chat_images WHERE conversation_id=%s", (cid,))
+
+    def load_summary(self, username, epoch):
+        return self._db.query_one(
+            "SELECT summary_text AS summary,summary_covered_count AS count FROM chat_conversations"
+            " WHERE username=%s AND id=%s AND epoch=%s",
+            (username, self.conversation_id, epoch),
+        )
+
+    def save_summary(self, username, epoch, previous, covered, summary):
+        return bool(self._db.execute(
+            "UPDATE chat_conversations SET summary_text=%s,summary_covered_count=%s"
+            " WHERE username=%s AND id=%s AND epoch=%s AND summary_covered_count=%s",
+            (summary, covered, username, self.conversation_id, epoch, previous),
+        ))
 
     def _lock(self, cur, username):
+        if self.conversation_id is not None:
+            cur.execute(
+                "SELECT id,epoch,preset,stage_state,project_id FROM chat_conversations WHERE username=%s AND id=%s FOR UPDATE",
+                (username, self.conversation_id),
+            )
+            return cur.fetchone()
         cur.execute(
             (
                 "INSERT INTO chat_conversations (id,username,epoch,slot,preset,stage_state) "
@@ -29,7 +182,7 @@ class DbChatStore:
         )
         cur.execute(
             (
-                "SELECT id,epoch,preset,stage_state FROM chat_conversations WHERE "
+                "SELECT id,epoch,preset,stage_state,project_id FROM chat_conversations WHERE "
                 "username=%s AND slot='default' FOR UPDATE"
             ),
             (username,),
@@ -73,6 +226,8 @@ class DbChatStore:
     def snapshot(self, username):
         with self._db.transaction() as cur:
             row = self._lock(cur, username)
+            if row is None:
+                raise ConversationNotFound("会话不存在")
             return self._snapshot(cur, row)
 
     def lookup_turn(self, username, turn_id):
@@ -82,9 +237,9 @@ class DbChatStore:
                 "a.conversation_id=m.conversation_id AND a.turn_id=m.turn_id AND "
                 "a.role='assistant') AS assistant_status FROM chat_messages m JOIN "
                 "chat_conversations c ON c.id=m.conversation_id WHERE c.username=%s AND "
-                "c.slot='default' AND m.turn_id=%s AND m.role='user'"
+                "((%s IS NULL AND c.slot='default') OR c.id=%s) AND m.turn_id=%s AND m.role='user'"
             ),
-            (username, turn_id),
+            (username, self.conversation_id, self.conversation_id, turn_id),
         )
         if row:
             row["has_assistant"] = row["assistant_status"] not in (None, "running")
@@ -103,10 +258,11 @@ class DbChatStore:
         inherit_image=True,
         detach_image=False,
         event_date=None,
+        title_candidate=None,
     ):
         with self._db.transaction() as cur:
             row = self._lock(cur, username)
-            if row["epoch"] != epoch:
+            if row is None or row["epoch"] != epoch:
                 return None
             cid = row["id"]
             cur.execute(
@@ -168,8 +324,10 @@ class DbChatStore:
                 (cid, turn_id, epoch),
             )
             cur.execute(
-                "UPDATE chat_conversations SET preset=%s,stage_state=%s WHERE id=%s",
-                (_json(preset), _json(stage_state), cid),
+                "UPDATE chat_conversations SET preset=%s,stage_state=%s,updated_at=UTC_TIMESTAMP(6),"
+                "title=CASE WHEN auto_title_pending=1 THEN COALESCE(%s,title) ELSE title END,"
+                "auto_title_pending=0 WHERE id=%s",
+                (_json(preset), _json(stage_state), title_candidate, cid),
             )
             cur.execute(
                 "INSERT INTO question_events (account,event_date,created_at,turn_id) VALUES (%s,%s,UTC_TIMESTAMP(),%s)",
@@ -182,7 +340,7 @@ class DbChatStore:
         """Persist a growing prefix only while this accepted turn is running."""
         with self._db.transaction() as cur:
             row = self._lock(cur, username)
-            if row["epoch"] != epoch:
+            if row is None or row["epoch"] != epoch:
                 return False
             cur.execute(
                 "SELECT content,reasoning,status FROM chat_messages WHERE conversation_id=%s "
@@ -207,7 +365,7 @@ class DbChatStore:
             raise ValueError("invalid terminal status")
         with self._db.transaction() as cur:
             row = self._lock(cur, username)
-            if row["epoch"] != epoch:
+            if row is None or row["epoch"] != epoch:
                 return False
             cur.execute(
                 "SELECT content,reasoning,status FROM chat_messages WHERE conversation_id=%s "
@@ -245,7 +403,10 @@ class DbChatStore:
             )
 
     def turn(self, username, turn_id):
-        snap = self.snapshot(username)
+        try:
+            snap = self.snapshot(username)
+        except ConversationNotFound:
+            return None
         history = snap["history"]
         for index, item in enumerate(history):
             if item["role"] == "user" and item["turn_id"] == turn_id:
@@ -281,6 +442,8 @@ class DbChatStore:
     def remove_image(self, username):
         with self._db.transaction() as cur:
             row = self._lock(cur, username)
+            if row is None:
+                return None
             cur.execute(
                 "DELETE FROM chat_active_images WHERE conversation_id=%s", (row["id"],)
             )
@@ -291,7 +454,7 @@ class DbChatStore:
             (
                 "SELECT i.id,i.mime_type,i.width,i.height,i.byte_length,i.data FROM "
                 "chat_images i JOIN chat_conversations c ON c.id=i.conversation_id WHERE "
-                "c.username=%s AND c.slot='default' AND i.id=%s"
+                "c.username=%s AND ((%s IS NULL AND c.slot='default') OR c.id=%s) AND i.id=%s"
             ),
-            (username, image_id),
+            (username, self.conversation_id, self.conversation_id, image_id),
         )

@@ -181,7 +181,12 @@ function isText(it: InlineItem): it is Extract<InlineItem, { kind: 'text' }> {
   overflow-x: auto;
   margin: 1em 0;
 }
+.math-block :deep(.katex-display) { min-width: max-content; }
 .math-inline {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: middle;
   white-space: nowrap;
 }
 .code-block {

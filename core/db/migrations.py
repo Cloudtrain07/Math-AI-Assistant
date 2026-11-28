@@ -555,6 +555,59 @@ def _run_migration_6(db) -> None:
         raise SchemaVersionError("迁移 6 账号偏好表结构不一致")
 
 
+_MIGRATION_7_COLUMNS = {
+    "title": ("VARCHAR(100) NOT NULL DEFAULT '原有对话'", "varchar(100)", "NO"),
+    "updated_at": ("DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)", "datetime(6)", "NO"),
+    "summary_text": ("LONGTEXT NULL", "longtext", "YES"),
+    "summary_covered_count": ("INT UNSIGNED NOT NULL DEFAULT 0", "int unsigned", "NO"),
+    "pinned_at": ("DATETIME(6) NULL", "datetime(6)", "YES"),
+    "auto_title_pending": ("TINYINT(1) NOT NULL DEFAULT 0", "tinyint(1)", "NO"),
+    "project_id": ("CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL", "char(36)", "YES"),
+}
+_CONVERSATION_COLUMN_SQL = [
+    f"ALTER TABLE chat_conversations ADD COLUMN {column} {definition}"
+    for column, (definition, _, _) in _MIGRATION_7_COLUMNS.items()
+]
+
+
+_PROJECT_TABLE_SQL = """CREATE TABLE IF NOT EXISTS chat_projects (
+      id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+      username VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+      name VARCHAR(100) NOT NULL,
+      created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+      CONSTRAINT fk_chat_project_account FOREIGN KEY (username) REFERENCES accounts(username) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci"""
+_PROJECT_FOREIGN_KEY_SQL = (
+    "ALTER TABLE chat_conversations ADD CONSTRAINT fk_chat_project"
+    " FOREIGN KEY (project_id) REFERENCES chat_projects(id) ON DELETE SET NULL"
+)
+_CLEAR_PROJECT_PINS_SQL = "UPDATE chat_conversations SET pinned_at=NULL WHERE project_id IS NOT NULL AND pinned_at IS NOT NULL"
+_MIGRATION_7_STATEMENTS = [_PROJECT_TABLE_SQL, *_CONVERSATION_COLUMN_SQL, _PROJECT_FOREIGN_KEY_SQL, _CLEAR_PROJECT_PINS_SQL]
+
+
+def _run_migration_7(db) -> None:
+    db.execute(_PROJECT_TABLE_SQL)
+    for (column, (_, column_type, nullable)), sql in zip(_MIGRATION_7_COLUMNS.items(), _CONVERSATION_COLUMN_SQL):
+        if not _column_exists(db, "chat_conversations", column):
+            db.execute(sql)
+        actual = db.query_one(
+            "SELECT COLUMN_TYPE, IS_NULLABLE FROM information_schema.columns WHERE table_schema=DATABASE()"
+            " AND table_name='chat_conversations' AND column_name=%s",
+            (column,),
+        )
+        if not actual or (actual["COLUMN_TYPE"].lower(), actual["IS_NULLABLE"]) != (column_type, nullable):
+            raise SchemaVersionError(f"迁移 7 会话列结构不一致：{column}")
+    foreign = db.query_one(
+        "SELECT DELETE_RULE, REFERENCED_TABLE_NAME FROM information_schema.referential_constraints"
+        " WHERE constraint_schema=DATABASE() AND table_name='chat_conversations' AND constraint_name='fk_chat_project'"
+    )
+    if not foreign:
+        db.execute(_PROJECT_FOREIGN_KEY_SQL)
+    elif foreign != {"DELETE_RULE": "SET NULL", "REFERENCED_TABLE_NAME": "chat_projects"}:
+        raise SchemaVersionError("迁移 7 会话项目外键结构不一致")
+    db.execute(_CLEAR_PROJECT_PINS_SQL)
+
+
 # (版本, 名称, 执行函数, 校验输入)。校验输入是对该迁移全部 SQL 文本的
 # 规范化列表，保证同一迁移在任何环境校验值一致。
 MIGRATIONS: list[tuple[int, str, Callable, list[str]]] = [
@@ -564,6 +617,7 @@ MIGRATIONS: list[tuple[int, str, Callable, list[str]]] = [
     (4, "chat_persistence", _run_migration_4, _MIGRATION_4_STATEMENTS),
     (5, "durable_call_accounting", _run_migration_5, _MIGRATION_5_STATEMENTS),
     (6, "account_preferences", _run_migration_6, _MIGRATION_6_STATEMENTS),
+    (7, "multiple_conversations", _run_migration_7, _MIGRATION_7_STATEMENTS),
 ]
 
 MAX_SCHEMA_VERSION = MIGRATIONS[-1][0]

@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import httpx
+from db_support import ConversationClient
 import uvicorn
 
 from api import create_api_app
@@ -50,7 +51,7 @@ def _app_process(db, data_dir, upstream):
     process = ctx.Process(target=_serve, args=(db._config, data_dir, upstream.base_url, port, stop))
     process.start()
     try:
-        with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=15) as client:
+        with ConversationClient(base_url=f"http://127.0.0.1:{port}", timeout=15) as client:
             deadline = time.monotonic() + 15
             while process.is_alive() and time.monotonic() < deadline:
                 try:

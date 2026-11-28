@@ -16,6 +16,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
+from db_support import ConversationClient
 import pytest
 
 from api import create_api_app
@@ -72,7 +73,7 @@ def db_env(db_database, tmp_path):
 
 
 def _login(env) -> httpx.Client:
-    client = httpx.Client(timeout=30)
+    client = ConversationClient(timeout=30)
     resp = client.post(
         f"{env.base}/api/login",
         json={"username": "user1", "password": "db-pw-1"},
@@ -208,13 +209,14 @@ def test_attach_evicted_reply_reads_mysql_without_repeating_accounting(db_env, m
     gate = threading.Event()
     env.upstream.plan["stream_gates"] = {(2, 1): gate}
     database_reads = []
-    read_turn = env.runtime.chat_store.turn
+    store_class = type(env.runtime.chat_store)
+    read_turn = store_class.turn
 
-    def record_turn(username, turn_id):
+    def record_turn(store, username, turn_id):
         database_reads.append(turn_id)
-        return read_turn(username, turn_id)
+        return read_turn(store, username, turn_id)
 
-    monkeypatch.setattr(env.runtime.chat_store, "turn", record_turn)
+    monkeypatch.setattr(store_class, "turn", record_turn)
 
     def counts():
         return (
@@ -275,7 +277,7 @@ def test_disconnect_then_attach_same_increment(db_env):
     client.close()  # 真实断开
 
     # attach 原生成：重放同一生成，不重新调用模型
-    attach_client = httpx.Client(timeout=30)
+    attach_client = ConversationClient(timeout=30)
     attach_client.post(
         f"{env.base}/api/login",
         json={"username": "user1", "password": "db-pw-1"},
@@ -413,16 +415,22 @@ def test_abort_after_summary_settles_summary_tokens(db_env):
         ],
     )
     client = _login(env)
+    gate = threading.Event()
+    env.upstream.plan["stream_gates"] = {(1, 1): gate}
     # SSE start 在摘要请求之前发出；读到首个 delta 说明摘要已完成、回答
     # 已开始流式——此刻断连，保证摘要明细（120）已存在
     head = _read_sse_head(
         env,
         client,
-        {"message": "1+2=?", "mode": "解答模式"},
+        {"message": "1+2=?", "mode": "解答模式", "generation_id": "stop-after-summary"},
         n_events=2,
     )
     assert [name for name, _ in head] == ["start", "delta"]
-    client.close()
+    try:
+        client.post(f"{env.base}/api/chat", json={"action": "stop", "generation_id": "stop-after-summary"}).raise_for_status()
+    finally:
+        gate.set()
+        client.close()
 
     # 等待服务端完成中止结算
     deadline = time.monotonic() + 30
@@ -496,10 +504,10 @@ def test_failed_answer_save_can_retry_without_calling_model(db_env, monkeypatch)
     def fail_reply(*args, **kwargs):
         raise DatabaseError("模拟回答保存失败")
 
-    with closing(_login(env)) as client, httpx.Client(timeout=15) as other:
+    with closing(_login(env)) as client, ConversationClient(timeout=15) as other:
         assert other.post(f"{env.base}/api/login", json={"username": "user2", "password": "db-pw-2"}).status_code == 200
         with monkeypatch.context() as patch:
-            patch.setattr(store, "finish_turn", fail_reply)
+            patch.setattr(type(store), "finish_turn", fail_reply)
             result = dict(_read_sse(env, client, {"message": "1+1=?"}))["done"]
         assert result["save_status"] == "failed"
         stored = client.get(f"{env.base}/api/history").json()["history"]
@@ -527,7 +535,7 @@ def test_failed_answer_save_can_retry_without_calling_model(db_env, monkeypatch)
 def test_clear_fences_background_reply_already_at_the_save_boundary(db_env, monkeypatch):
     env = db_env
     store = env.runtime.chat_store
-    real_finish = store.finish_turn
+    real_finish = type(store).finish_turn
     at_boundary = threading.Event()
     release = threading.Event()
     rejected = threading.Event()
@@ -540,7 +548,7 @@ def test_clear_fences_background_reply_already_at_the_save_boundary(db_env, monk
             rejected.set()
         return result
 
-    monkeypatch.setattr(store, "finish_turn", delayed_finish)
+    monkeypatch.setattr(type(store), "finish_turn", delayed_finish)
     with closing(_login(env)) as client:
         head = _read_sse_head(env, client, {
             "message": "过期的题目", "background": True, "generation_id": "clear-fence",
@@ -548,15 +556,17 @@ def test_clear_fences_background_reply_already_at_the_save_boundary(db_env, monk
         assert head[0][0] == "start"
         try:
             assert at_boundary.wait(10)
-            assert client.post(f"{env.base}/api/clear").json()["ok"]
+            row = client.get(f"{env.base}/api/conversations").json()["conversations"][0]
+            endpoint = f"{env.base}/api/conversations/{row['id']}"
+            assert client.delete(endpoint).status_code == 409
         finally:
             release.set()
-        assert rejected.wait(10)
-        history = client.get(f"{env.base}/api/history").json()
-        assert history["history"] == []
-        assert history["preset"] is None
-        assert not history.get("generation")
-        assert store.snapshot("user1")["history"] == []
+        client.post(f"{env.base}/api/chat", json={"action": "attach", "generation_id": "clear-fence"})
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and client.delete(endpoint).status_code == 409:
+            time.sleep(0.05)
+        assert client.get(f"{env.base}/api/history", params={"conversation_id": row["id"]}).status_code == 404
+        assert not rejected.is_set()
         assert env.store.get_questions(TODAY) == 1
 
 
@@ -593,7 +603,7 @@ def test_settings_default_reads_live_profile_and_old_preset_stays_locked(db_env,
             username=username, display_name="新测试账号", level="初中", disabled=False,
         )) == 0
 
-    with httpx.Client(timeout=15) as client:
+    with ConversationClient(timeout=15) as client:
         assert client.post(f"{env.base}/api/login", json={"username": username, "password": password}).status_code == 200
 
         def levels():
@@ -610,7 +620,7 @@ def test_settings_default_reads_live_profile_and_old_preset_stays_locked(db_env,
         old = dict(_read_sse(env, client, {"message": "旧对话继续", "level": "小学"}))
         assert old["start"]["preset"]["level"] == "初中"
         assert client.get(f"{env.base}/api/history").json()["preset"]["level"] == "初中"
-        assert client.post(f"{env.base}/api/clear").json()["ok"]
+        assert client.post(f"{env.base}/api/conversations").status_code == 201
         new = dict(_read_sse(env, client, {"message": "新对话第一问"}))
         assert new["start"]["preset"]["level"] == "小学"
         assert (before, after) == (("初中", "初中"), ("小学", "小学"))
@@ -618,7 +628,7 @@ def test_settings_default_reads_live_profile_and_old_preset_stays_locked(db_env,
 
 def test_profile_read_failure_is_reported_by_settings_but_chat_uses_default(db_env, monkeypatch):
     env = db_env
-    with httpx.Client(timeout=15) as client:
+    with ConversationClient(timeout=15) as client:
         response = client.post(f"{env.base}/api/login", json={"username": "user2", "password": "db-pw-2"})
         assert response.status_code == 200
         assert client.get(f"{env.base}/api/settings").json()["default_level"] == "初中"
@@ -640,7 +650,7 @@ def test_account_provider_preference_uses_session_and_rejects_stale_writes(db_en
     headers = {"X-MAA-Expected-Account": "user1"}
     body = {"provider_id": "fake-db-provider", "expected_revision": None}
 
-    with httpx.Client() as anonymous, closing(_login(db_env)) as client:
+    with ConversationClient() as anonymous, closing(_login(db_env)) as client:
         assert anonymous.get(url).status_code == 401
         assert anonymous.put(url, headers=headers, json=body).status_code == 401
         assert client.get(url).json() == {"provider_id": None, "revision": None}

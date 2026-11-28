@@ -80,7 +80,7 @@ def test_replaced_completed_generation_releases_cached_events():
 
     manager.start("alice", "second", factory, TurnAbort(), 2)
     assert manager.items["alice"]["id"] == "second"
-    entry = manager.seen[("alice", "first")]
+    entry = manager.seen[("alice", "first", None)]
     assert entry is None, f"Retains {len(entry['events'])} old event(s) in seen"
     with pytest.raises(HTTPException) as duplicate:
         manager.start("alice", "first", factory, TurnAbort(), 0)

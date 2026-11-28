@@ -126,3 +126,48 @@ class HistoryCompressor:
             if content:
                 lines.append(f"{role}：{content}")
         return "；".join(lines) if lines else ""
+
+
+class PersistedHistoryCompressor(HistoryCompressor):
+    """One turn's adapter to the summary attached to its conversation."""
+
+    def __init__(self, store, username, epoch):
+        self.store = store
+        self.username = username
+        self.epoch = epoch
+        self.covered_count = 0
+
+    def get_summary(self, username, history, window_size, client, turn_abort=None, call_recorder=None):
+        from core.db.errors import DatabaseError
+
+        try:
+            state = self.store.load_summary(self.username, self.epoch)
+        except DatabaseError:
+            return ""
+        if not state or window_size <= 0:
+            return ""
+        previous = state["count"]
+        summary = state["summary"] or ""
+        target = max(0, len(history) - window_size)
+        # A failed terminal save can still revise a running row behind the current turn.
+        for index, message in enumerate(history[:target]):
+            if message.get("status") == "running":
+                target = max(0, index - 1)
+                break
+        self.covered_count = previous
+        if target <= previous:
+            return summary
+        recent = history[previous:target]
+        updated = self._summarize(client, summary, recent, turn_abort, call_recorder)
+        if turn_abort is not None and turn_abort.event.is_set():
+            return summary
+        if not updated:
+            excerpt = self._fallback_summary(recent)
+            updated = "；".join(part for part in (summary, excerpt) if part)
+        try:
+            if self.store.save_summary(self.username, self.epoch, previous, target, updated):
+                self.covered_count = target
+                return updated
+        except DatabaseError:
+            pass
+        return summary

@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import httpx
 import pymysql
 import pytest
 
@@ -442,3 +443,20 @@ def running_db_api(runtime, app):
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+class ConversationClient(httpx.Client):
+    """Keep the existing single-view regression tests on a real scoped route."""
+
+    def send(self, request, *args, **kwargs):
+        routes = {"/api/chat", "/api/history", "/api/images", "/api/chat/retry-save"}
+        if (request.url.path in routes or request.url.path.startswith("/api/chat/turn/")) and (
+            "conversation_id" not in request.url.params and "maa_session=" in request.headers.get("cookie", "")
+        ):
+            endpoint = request.url.copy_with(path="/api/conversations", query=None)
+            listed = self.get(endpoint)
+            if listed.is_success:
+                rows = listed.json()["conversations"]
+                selected = rows[0] if rows else self.post(endpoint).raise_for_status().json()
+                request.url = request.url.copy_merge_params({"conversation_id": selected["id"]})
+        return super().send(request, *args, **kwargs)

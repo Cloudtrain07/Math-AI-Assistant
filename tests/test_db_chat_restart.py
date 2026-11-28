@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager
 
 import httpx
+from db_support import ConversationClient
 import uvicorn
 
 from api import create_api_app
@@ -57,7 +58,7 @@ def _app_process(db, data_dir):
     process = context.Process(target=_serve, args=(db._config, data_dir, port, stop, calls))
     process.start()
     try:
-        with httpx.Client(base_url=f'http://127.0.0.1:{port}', timeout=10) as client:
+        with ConversationClient(base_url=f'http://127.0.0.1:{port}', timeout=10) as client:
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline and process.is_alive():
                 try:
@@ -81,6 +82,7 @@ def _app_process(db, data_dir):
 
 
 def _sign_in(client, index=0):
+    client.cookies.clear()
     account = SEED_ACCOUNTS[index]
     response = client.post('/api/login', json={
         'username': account['username'], 'password': account['password'],
@@ -162,7 +164,7 @@ def test_old_previews_and_actual_followup_image_survive_process_restart(db_datab
 
         _send(client, '刚才那张图里为什么角 A 等于角 B')
         _assert_model_color(calls, 2)
-        with httpx.Client(base_url=client.base_url) as other:
+        with ConversationClient(base_url=client.base_url) as other:
             _sign_in(other, 1)
             assert other.get('/api/history').json()['history'] == []
             assert other.get('/api/history', params={'preview_id': history['active_preview_id']}).status_code == 404

@@ -6,6 +6,7 @@
 import { SseParser } from './sse'
 
 export interface UserInfo {
+  conversation_mode?: 'account' | 'single'
   username: string
   display_name: string
   level: string
@@ -14,6 +15,7 @@ export interface UserInfo {
 }
 
 export interface ChatMessage {
+  retry_save_available?: boolean
   reasoning_text?: string
   turn_id?: string
   status?: string
@@ -178,7 +180,60 @@ export async function fetchMe(): Promise<UserInfo | null> {
   return (await resp.json()) as UserInfo
 }
 
-export async function fetchHistory(): Promise<{
+export interface ConversationInfo {
+  id: string
+  title: string
+  updated_at: string
+  pinned_at: string | null
+  project_id: string | null
+}
+
+export interface ProjectInfo { id: string; name: string }
+
+export function conversationUrl(path: string, id?: string | null): string {
+  return id ? path + (path.includes('?') ? '&' : '?') + 'conversation_id=' + encodeURIComponent(id) : path
+}
+
+async function conversationRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, { ...init, cache: 'no-store' })
+  const body = await readJson(response)
+  if (!response.ok) throw new TurnHttpError(typeof body?.detail === 'string' ? body.detail : '会话操作失败', response.status)
+  return body as T
+}
+
+export const listConversations = () =>
+  conversationRequest<{ conversations: ConversationInfo[]; projects: ProjectInfo[] }>('/api/conversations')
+export const createConversation = (projectId: string | null = null) =>
+  conversationRequest<ConversationInfo>('/api/conversations', {
+    method: 'POST',
+    ...(projectId ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project_id: projectId }) } : {}),
+  })
+export const createProject = (name: string) =>
+  conversationRequest<ProjectInfo>('/api/projects', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
+  })
+export const renameProject = (id: string, name: string) =>
+  conversationRequest<ProjectInfo>('/api/projects/' + encodeURIComponent(id), {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
+  })
+export const deleteProject = (id: string) =>
+  conversationRequest<{ ok: boolean }>('/api/projects/' + encodeURIComponent(id), { method: 'DELETE' })
+export const moveConversation = (id: string, projectId: string | null) =>
+  conversationRequest<ConversationInfo>('/api/conversations/' + encodeURIComponent(id), {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project_id: projectId }),
+  })
+export const renameConversation = (id: string, title: string) =>
+  conversationRequest<ConversationInfo>('/api/conversations/' + encodeURIComponent(id), {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title }),
+  })
+export const setConversationPinned = (id: string, pinned: boolean) =>
+  conversationRequest<ConversationInfo>('/api/conversations/' + encodeURIComponent(id), {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pinned }),
+  })
+export const deleteConversation = (id: string) =>
+  conversationRequest<{ ok: boolean }>('/api/conversations/' + encodeURIComponent(id), { method: 'DELETE' })
+
+export async function fetchHistory(conversationId?: string | null): Promise<{
   history: ChatMessage[]
   preset: TeachingPreset | null
   notice: string
@@ -187,15 +242,15 @@ export async function fetchHistory(): Promise<{
   image_preview_missing?: boolean
   active_preview_id?: string
 }> {
-  const resp = await fetch('/api/history')
+  const resp = await fetch(conversationUrl('/api/history', conversationId), { cache: 'no-store' })
   // 非成功状态一律抛错：调用方必须能区分「读到了空对话」与「没读到」。
   // 失败若被吞成空历史，界面像新对话而服务端旧历史仍在（模型记得旧对话）。
-  if (!resp.ok) throw new Error(`读取聊天记录失败（HTTP ${resp.status}）`)
+  if (!resp.ok) throw new TurnHttpError(`读取聊天记录失败（HTTP ${resp.status}）`, resp.status)
   return await resp.json()
 }
 
 /** 按原轮次读取已保存结果；此请求不会发起模型调用。 */
-export async function fetchTurn(turnId: string): Promise<{
+export async function fetchTurn(turnId: string, conversationId?: string | null): Promise<{
   turn_id: string
   status: string
   messages: ChatMessage[]
@@ -203,7 +258,7 @@ export async function fetchTurn(turnId: string): Promise<{
   preview_id?: string
   retry_save_available?: boolean
 }> {
-  const resp = await fetch(`/api/chat/turn/${encodeURIComponent(turnId)}`)
+  const resp = await fetch(conversationUrl(`/api/chat/turn/${encodeURIComponent(turnId)}`, conversationId))
   const body = await readJson(resp)
   if (!resp.ok) throw new TurnHttpError(typeof body?.detail === 'string' ? body.detail : `读取回答失败（HTTP ${resp.status}）`, resp.status)
   if (!body || !Array.isArray(body.messages) || typeof body.status !== 'string') throw new Error('读取回答失败：返回格式无效')
@@ -223,8 +278,8 @@ export class RetrySaveError extends Error {
 }
 
 /** 仅重试持久化服务端已完成的回答，不重新请求模型。 */
-export async function retrySave(turnId: string): Promise<void> {
-  const resp = await fetch('/api/chat/retry-save', {
+export async function retrySave(turnId: string, conversationId?: string | null): Promise<void> {
+  const resp = await fetch(conversationUrl('/api/chat/retry-save', conversationId), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ turn_id: turnId }),
@@ -356,10 +411,11 @@ export async function uploadImage(
   blob: Blob,
   name = 'edited.jpg',
   signal?: AbortSignal,
+  conversationId?: string | null,
 ): Promise<{ image_id: string; width: number; height: number }> {
   const form = new FormData()
   form.append('file', blob, name)
-  const resp = await fetch('/api/images', { method: 'POST', body: form, signal })
+  const resp = await fetch(conversationUrl('/api/images', conversationId), { method: 'POST', body: form, signal })
   const body = await readJson(resp)
   if (!resp.ok) {
     throw new Error((body && body.detail) || '图片上传失败，请重试')
@@ -368,8 +424,8 @@ export async function uploadImage(
 }
 
 /** 显式移除图片（含阻止上一条消息的附图在后续轮次重新附带）。 */
-export async function removeImage(): Promise<{ ok: boolean; message?: string }> {
-  const resp = await fetch('/api/images', { method: 'DELETE' })
+export async function removeImage(conversationId?: string | null): Promise<{ ok: boolean; message?: string }> {
+  const resp = await fetch(conversationUrl('/api/images', conversationId), { method: 'DELETE' })
   if (!resp.ok) return { ok: false }
   return await resp.json()
 }
@@ -424,14 +480,14 @@ export async function adminResetPassword(
 export async function streamChat(
   message: string,
   settings: TurnSettings,
-  handlers: StreamHandlers & { signal?: AbortSignal; imageId?: string | null; generationId?: string },
+  handlers: StreamHandlers & { signal?: AbortSignal; imageId?: string | null; generationId?: string; conversationId?: string | null },
 ): Promise<
   { kind: 'done'; payload: DonePayload } | { kind: 'rejected'; payload: RejectedPayload }
 > {
   const body: Record<string, unknown> = { message, ...settings }
   if (handlers.imageId) body.image_id = handlers.imageId
   if (handlers.generationId) Object.assign(body, { background: true, generation_id: handlers.generationId })
-  const resp = await fetch('/api/chat', {
+  const resp = await fetch(conversationUrl('/api/chat', handlers.conversationId), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -440,14 +496,14 @@ export async function streamChat(
   return consumeTurnStream(resp, handlers)
 }
 
-export async function attachGeneration(id: string, handlers: StreamHandlers & { signal?: AbortSignal }) {
-  const resp = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+export async function attachGeneration(id: string, handlers: StreamHandlers & { signal?: AbortSignal; conversationId?: string | null }) {
+  const resp = await fetch(conversationUrl('/api/chat', handlers.conversationId), { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action: 'attach', generation_id: id }), signal: handlers.signal })
   return consumeTurnStream(resp, handlers)
 }
 
-export async function stopGeneration(id: string) {
-  const resp = await fetch('/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+export async function stopGeneration(id: string, conversationId?: string | null) {
+  const resp = await fetch(conversationUrl('/api/chat', conversationId), { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ action: 'stop', generation_id: id }) })
   if (!resp.ok) throw new Error('停止请求失败，请重试。')
 }
