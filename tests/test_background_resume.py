@@ -64,3 +64,27 @@ def test_clear_before_worker_start_cannot_begin_new_epoch():
         time.sleep(.01)
     assert abort.event.is_set()
     assert calls == []
+
+
+def test_replaced_completed_generation_releases_cached_events():
+    manager = BackgroundGenerations()
+
+    def factory():
+        yield _sse("done", {"answer": "previous answer"})
+
+    manager.start("alice", "first", factory, TurnAbort(), 0)
+    first = manager.items["alice"]
+    with first["condition"]:
+        assert first["condition"].wait_for(lambda: first["finished"], timeout=2)
+    assert len(first["events"]) == 1
+
+    manager.start("alice", "second", factory, TurnAbort(), 2)
+    assert manager.items["alice"]["id"] == "second"
+    entry = manager.seen[("alice", "first")]
+    assert entry is None, f"Retains {len(entry['events'])} old event(s) in seen"
+    with pytest.raises(HTTPException) as duplicate:
+        manager.start("alice", "first", factory, TurnAbort(), 0)
+    assert duplicate.value.status_code == 409
+    with pytest.raises(HTTPException) as attach:
+        manager.operation("alice", "first", "attach")
+    assert attach.value.status_code == 404

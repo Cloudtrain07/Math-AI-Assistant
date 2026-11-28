@@ -1732,10 +1732,11 @@ class BackgroundGenerations:
                 raise HTTPException(status_code=503, detail="生成服务繁忙，请稍后重试")
             if item and not item["finished"]:
                 raise HTTPException(status_code=409, detail="上一条回答还在生成中")
+            if item:
+                # Keep the duplicate-create marker; old attaches can read the saved turn from MySQL.
+                self.seen[(username, item["id"])] = None
             item = {"id": generation_id, "abort": abort, "events": [], "size": 0,
                     "finished": False, "invalid": False, "history_length": history_length, "condition": threading.Condition()}
-            if item:
-                self.seen[(username, item["id"])] = None
             self.items[username] = item
             self.seen[key] = item
             self.seen_at[key] = time.monotonic()
@@ -2076,9 +2077,7 @@ def create_api_app(
         非展示配置；默认模型与模型选项同源，前端无需二次推断。
         """
         rt = app.state.runtime
-        account = next(
-            (a for a in rt.accounts if a["username"] == username), None
-        )
+        account = _account_for(username)
         level = account.get("level") if account else None
         # 每个模型的思考档位由共享的纯能力函数给出，前端不自行维护规则；
         # effort_levels 为空表示该模型不显示强度选择（如 Qwen3.7、MiMo）

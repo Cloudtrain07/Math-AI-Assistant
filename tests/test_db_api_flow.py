@@ -12,12 +12,14 @@ import json
 import threading
 import time
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from api import create_api_app
+from core import db_cli
 from core.db import accounts_store
 from core.db.errors import DatabaseError
 from core.db.usage_store import DbUsageStore
@@ -171,8 +173,8 @@ def test_summary_plus_answer_counts(db_env):
             {"role": "assistant", "content": "较早的回答二"},
         ],
     )
-    client = _login(env)
-    events = _read_sse(env, client, {"message": "1+2=?", "mode": "解答模式"})
+    with closing(_login(env)) as client:
+        events = _read_sse(env, client, {"message": "1+2=?", "mode": "解答模式"})
     done = dict(events)["done"]
     # 网页"单次回答用量"继续表示该回答（380）；日账含摘要 token（500）
     assert done["turn_total"] == 380
@@ -198,7 +200,52 @@ def test_summary_plus_answer_counts(db_env):
     # 假上游确实收到两次上游请求（一次非流式摘要、一次流式回答）
     upstream_requests = env.upstream.requests()
     assert [r["stream"] for r in upstream_requests] == [False, True]
-    client.close()
+
+
+def test_attach_evicted_reply_reads_mysql_without_repeating_accounting(db_env, monkeypatch):
+    env = db_env
+    env.runtime.settings = replace(env.runtime.settings, max_history_messages=100)
+    gate = threading.Event()
+    env.upstream.plan["stream_gates"] = {(2, 1): gate}
+    database_reads = []
+    read_turn = env.runtime.chat_store.turn
+
+    def record_turn(username, turn_id):
+        database_reads.append(turn_id)
+        return read_turn(username, turn_id)
+
+    monkeypatch.setattr(env.runtime.chat_store, "turn", record_turn)
+
+    def counts():
+        return (
+            len(env.upstream.requests()), env.store.get_questions(TODAY),
+            env.store.count_calls(TODAY), env.store.get_used(TODAY, "user1"),
+            env.store.get_total(TODAY),
+        )
+
+    with closing(_login(env)) as client:
+        first = dict(_read_sse(env, client, {
+            "message": "问题 A", "generation_id": "old-A", "background": True,
+        }))["done"]
+        assert counts() == (1, 1, 1, 380, 380)
+        try:
+            head = _read_sse_head(env, client, {
+                "message": "问题 B", "generation_id": "active-B", "background": True,
+            }, n_events=2)
+            assert [kind for kind, _ in head] == ["start", "delta"]
+            assert counts() == (2, 2, 1, 380, 380)
+            before = counts()
+            recovered = dict(_read_sse(env, client, {"action": "attach", "generation_id": "old-A"}))["done"]
+            assert recovered["answer"] == first["answer"] == "答案"
+            assert recovered["generation_status"] == "completed"
+            assert database_reads == ["old-A"]
+            assert counts() == before
+        finally:
+            gate.set()
+        continued = dict(_read_sse(env, client, {"action": "attach", "generation_id": "active-B"}))["done"]
+        assert continued["answer"] == "答案"
+        assert database_reads == ["old-A"]
+        assert counts() == (2, 2, 2, 760, 760)
 
 
 # ===================== 断连后 attach 原生成 =====================
@@ -526,3 +573,38 @@ def test_profile_updates_reflect_immediately(db_env):
     stats = client.get(f"{env.base}/api/admin/stats").json()
     target = next(a for a in stats["accounts"] if a["username"] == "user1")
     assert target["display_name"] == "新名字"
+
+
+def test_settings_default_reads_live_profile_and_old_preset_stays_locked(db_env, monkeypatch):
+    env = db_env
+    username = "created_after_start"
+    password = "db-pw-new-test"
+    assert username not in {account["username"] for account in env.runtime.accounts}
+    with monkeypatch.context() as patch:
+        patch.setattr(db_cli, "_prompt_password", lambda: password)
+        patch.setattr(db_cli, "_load_config", lambda: (None, env.db))
+        assert db_cli.cmd_create_account(SimpleNamespace(
+            username=username, display_name="新测试账号", level="初中", disabled=False,
+        )) == 0
+
+    with httpx.Client(timeout=15) as client:
+        assert client.post(f"{env.base}/api/login", json={"username": username, "password": password}).status_code == 200
+
+        def levels():
+            me = client.get(f"{env.base}/api/me")
+            settings = client.get(f"{env.base}/api/settings")
+            assert me.status_code == settings.status_code == 200
+            return me.json()["level"], settings.json()["default_level"]
+
+        before = levels()
+        first = dict(_read_sse(env, client, {"message": "旧对话第一问"}))
+        assert first["start"]["preset"]["level"] == "初中"
+        assert accounts_store.update_profile(env.db, username, level="小学")
+        after = levels()
+        old = dict(_read_sse(env, client, {"message": "旧对话继续", "level": "小学"}))
+        assert old["start"]["preset"]["level"] == "初中"
+        assert client.get(f"{env.base}/api/history").json()["preset"]["level"] == "初中"
+        assert client.post(f"{env.base}/api/clear").json()["ok"]
+        new = dict(_read_sse(env, client, {"message": "新对话第一问"}))
+        assert new["start"]["preset"]["level"] == "小学"
+        assert (before, after) == (("初中", "初中"), ("小学", "小学"))

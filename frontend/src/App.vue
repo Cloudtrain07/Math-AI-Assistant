@@ -1118,13 +1118,18 @@ async function onClearClick() {
   clearArmed.value = false
   // 显式清空是唯一允许覆盖恢复结果的操作：递增代次丢弃在途恢复，
   // 并解除读取失败门禁（服务端历史已清空，界面与上下文重新一致）
-  restoreEpoch++
+  const epoch = ++restoreEpoch
   const result = await clearConversation()
+  if (epoch !== restoreEpoch) return
   if (result.ok) {
+    historyLoading.value = true
+    const defaults = await fetchSettings().catch(() => null)
+    if (epoch !== restoreEpoch) return
     releaseMessageImages()
     messages.value = []
     preset.value = null
-    level.value = settings.value?.default_level ?? me.value?.level ?? '高中'
+    if (defaults && settings.value) settings.value.default_level = defaults.default_level
+    level.value = defaults?.default_level ?? settings.value?.default_level ?? me.value?.level ?? '高中'
     mode.value = settings.value?.default_mode ?? '互动模式'
     setStatus(result.message, 'success')
     usageText.value = ''
