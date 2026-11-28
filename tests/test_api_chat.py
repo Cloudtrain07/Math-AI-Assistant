@@ -708,3 +708,35 @@ def test_continue_accepts_web_limits(env):
     )
     assert resp.status_code == 200
     assert fake.limit_calls[-1] == {"max_tokens": 600000, "max_wait_seconds": 900}
+
+
+@pytest.mark.parametrize(
+    "path,payload",
+    [
+        pytest.param("/api/chat", {"message": "题目", "generation_id": ""}, id="empty-chat"),
+        pytest.param("/api/continue", {"generation_id": "a" * 101}, id="too-long-continue"),
+        pytest.param("/api/chat", {"action": "attach", "generation_id": "é"}, id="non-ascii-attach"),
+        pytest.param("/api/chat", {"action": "stop", "generation_id": "a/b"}, id="punctuation-stop"),
+        pytest.param("/api/chat", {"message": "题目", "background": True}, id="missing-background-chat"),
+        pytest.param("/api/continue", {"background": True}, id="missing-background-continue"),
+        pytest.param("/api/chat", {"action": "attach"}, id="missing-attach"),
+        pytest.param("/api/chat", {"action": "stop"}, id="missing-stop"),
+    ],
+)
+def test_generation_id_rejected_before_model_call(env, path, payload):
+    tc, _, fake, _, _ = env
+    response = tc.post(path, json=payload)
+    assert response.status_code == 400
+    assert response.json() == {"detail": "无效的生成标识"}
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("generation_id", ["_", "Az09-_" + "a" * 94], ids=["length-1", "length-100"])
+def test_background_generation_id_accepts_boundary_lengths(env, generation_id):
+    tc, _, fake, _, _ = env
+    status, events = _chat(tc, "题目", background=True, generation_id=generation_id)
+    assert status == 200 and events[-1][0] == "done"
+    response = tc.post("/api/chat", json={"action": "attach", "generation_id": generation_id})
+    assert response.status_code == 200
+    assert parse_sse(response.text)[-1] == events[-1]
+    assert len(fake.calls) == 1

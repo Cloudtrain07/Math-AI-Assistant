@@ -712,19 +712,21 @@ def _session_cookie(request: Request) -> str | None:
     return request.cookies.get(SESSION_COOKIE)
 
 
-def app_account_reader(runtime: AppRuntime, username: str) -> dict | None:
-    """供核心设置解析使用的账号资料读取：数据库模式实时读库。
-
-    读取失败返回 None（走缺省学段），不在设置解析层抛 503。
-    """
+def _read_account_profile(runtime: AppRuntime, username: str) -> dict | None:
+    """数据库模式实时读库，隔离 JSON 模式读账号快照。"""
     if runtime.database is not None:
         from core.db import accounts_store
 
-        try:
-            return accounts_store.get_public_account(runtime.database, username)
-        except DatabaseError:
-            return None
+        return accounts_store.get_public_account(runtime.database, username)
     return next((a for a in runtime.accounts if a["username"] == username), None)
+
+
+def app_account_reader(runtime: AppRuntime, username: str) -> dict | None:
+    """聊天路径在账号资料读取失败时回退到缺省学段。"""
+    try:
+        return _read_account_profile(runtime, username)
+    except DatabaseError:
+        return None
 
 
 def accounts_store_list(db) -> list[dict]:
@@ -862,6 +864,15 @@ class ContinueBody(TurnSettings):
     """继续生成：不带消息文本，指令由服务端按服务端历史构造。"""
     generation_id: str | None = None
     background: bool = False
+
+
+def _validate_generation_id(generation_id: str | None) -> None:
+    if (
+        not generation_id
+        or len(generation_id) > 100
+        or not all(char.isascii() and (char.isalnum() or char in "-_") for char in generation_id)
+    ):
+        raise HTTPException(status_code=400, detail="无效的生成标识")
 
 
 # ===================== SSE 事件映射 =====================
@@ -1715,8 +1726,7 @@ class BackgroundGenerations:
                 item["condition"].notify_all()
 
     def start(self, username, generation_id, factory, abort, history_length):
-        if not generation_id or len(generation_id) > 100 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in generation_id):
-            raise HTTPException(status_code=400, detail="无效的生成标识")
+        _validate_generation_id(generation_id)
         with self.lock:
             self._prune()
             key = (username, generation_id)
@@ -1765,8 +1775,7 @@ class BackgroundGenerations:
                 item["condition"].notify_all()
 
     def operation(self, username, generation_id, action):
-        if not generation_id or len(generation_id) > 100 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in generation_id):
-            raise HTTPException(status_code=400, detail="无效的生成标识")
+        _validate_generation_id(generation_id)
         with self.lock:
             self._prune()
             item = self.items.get(username)
@@ -1902,19 +1911,13 @@ def create_api_app(
         return {"ok": True}
 
     def _account_for(username: str) -> dict | None:
-        """账号资料：数据库模式实时读库（在线更新立即生效），JSON 模式用快照。"""
-        if runtime.database is not None:
-            from core.db import accounts_store
-
-            try:
-                return accounts_store.get_public_account(runtime.database, username)
-            except DatabaseError:
-                raise HTTPException(
-                    status_code=503, detail="账号服务暂时不可用，请稍后重试"
-                ) from None
-        return next(
-            (a for a in runtime.accounts if a["username"] == username), None
-        )
+        """账号和设置接口明确报告账号资料读取错误。"""
+        try:
+            return _read_account_profile(runtime, username)
+        except DatabaseError:
+            raise HTTPException(
+                status_code=503, detail="账号服务暂时不可用，请稍后重试"
+            ) from None
 
     @app.get("/api/me")
     def me(request: Request, username: str = Depends(_current_user)):
@@ -2213,8 +2216,8 @@ def create_api_app(
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
         if body.action != "create":
             raise HTTPException(status_code=400, detail="不支持的操作")
-        if body.generation_id is not None and (not body.generation_id or len(body.generation_id) > 100 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in body.generation_id)):
-            raise HTTPException(status_code=400, detail="无效的生成标识")
+        if body.generation_id is not None:
+            _validate_generation_id(body.generation_id)
         if body.mode not in MODES:
             raise HTTPException(status_code=400, detail="不支持的模式")
         image_id = None
@@ -2260,8 +2263,8 @@ def create_api_app(
         username: str = Depends(_current_user),
     ):
         """继续生成：服务端历史 + build_continue_message + force_continue=True。"""
-        if body.generation_id is not None and (not body.generation_id or len(body.generation_id) > 100 or not all(c.isascii() and (c.isalnum() or c in "-_") for c in body.generation_id)):
-            raise HTTPException(status_code=400, detail="无效的生成标识")
+        if body.generation_id is not None:
+            _validate_generation_id(body.generation_id)
         if body.mode not in MODES:
             raise HTTPException(status_code=400, detail="不支持的模式")
         resolved = _resolve_turn_settings(app.state.runtime, body)

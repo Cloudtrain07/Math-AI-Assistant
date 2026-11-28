@@ -608,3 +608,23 @@ def test_settings_default_reads_live_profile_and_old_preset_stays_locked(db_env,
         new = dict(_read_sse(env, client, {"message": "新对话第一问"}))
         assert new["start"]["preset"]["level"] == "小学"
         assert (before, after) == (("初中", "初中"), ("小学", "小学"))
+
+
+def test_profile_read_failure_is_reported_by_settings_but_chat_uses_default(db_env, monkeypatch):
+    env = db_env
+    with httpx.Client(timeout=15) as client:
+        response = client.post(f"{env.base}/api/login", json={"username": "user2", "password": "db-pw-2"})
+        assert response.status_code == 200
+        assert client.get(f"{env.base}/api/settings").json()["default_level"] == "初中"
+
+        def fail_profile(*_args):
+            raise DatabaseError("模拟账号资料查询失败")
+
+        monkeypatch.setattr(accounts_store, "get_public_account", fail_profile)
+        for path in ("/api/me", "/api/settings"):
+            response = client.get(f"{env.base}{path}")
+            assert response.status_code == 503
+            assert response.json() == {"detail": "账号服务暂时不可用，请稍后重试"}
+        events = dict(_read_sse(env, client, {"message": "解这个方程"}))
+        assert events["start"]["preset"]["level"] == "高中"
+        assert events["done"]["error"] == ""
