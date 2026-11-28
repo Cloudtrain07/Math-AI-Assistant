@@ -3,7 +3,7 @@
 
 覆盖：上传登录/大小/格式/解码/像素校验；服务端生成文件名与账号隔离目录；
 跨账号 image_id 拒绝；纯图片与图文发送（假视觉客户端收到编辑后图片的
-模型消息）；继续生成不重新附图；不支持视觉拒绝后保留图片可重试；新题
+模型消息）；不支持视觉拒绝后保留图片可重试；新题
 丢图并清理文件；替换图片删除旧文件；清空删除临时文件且旧轮次无法恢复。
 """
 
@@ -164,18 +164,6 @@ def test_foreign_and_unknown_image_id_rejected(env):
     assert vision.calls == []
 
 
-def test_continue_does_not_reattach_image(env):
-    tc, _, vision, _ = env
-    image_id = upload_image(tc, make_png()).json()["image_id"]
-    chat(tc, "请看图解题", image_id=image_id)
-    resp = tc.post("/api/continue", json={})
-    assert resp.status_code == 200
-    events = parse_sse(resp.text)
-    assert events[-1][0] == "done"
-    # 继续生成不重新附图
-    assert last_image_part(vision.calls[1]) is None
-
-
 def test_no_vision_rejects_and_keeps_image_for_retry(api_runtime, tmp_path):
     plain = FakeStreamClient()
     api_runtime.client = plain
@@ -253,6 +241,7 @@ def test_replace_image_deletes_old_file(env):
 
 
 @pytest.mark.parametrize("question", [
+    "把上一步讲完",
     "刚才那张图里，为什么角A等于角B？",
     "图中这一步为什么能写成 x=3？",
     r"这一步为什么能写成 \(x=3\)？",

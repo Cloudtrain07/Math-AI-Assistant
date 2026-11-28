@@ -505,6 +505,13 @@ def test_failed_answer_save_can_retry_without_calling_model(db_env, monkeypatch)
         stored = client.get(f"{env.base}/api/history").json()["history"]
         assert [m["role"] for m in stored] == ["user", "assistant"]
         assert stored[-1]["status"] != "completed"
+        def accounting():
+            return (len(env.upstream.requests()), env.store.count_calls(TODAY),
+                    env.store.get_questions(TODAY), env.store.get_used(TODAY, "user1"),
+                    env.store.get_total(TODAY))
+
+        before = accounting()
+        assert before == (1, 1, 1, 380, 380)
         retry = f"{env.base}/api/chat/retry-save"
         body = {"turn_id": result["turn_id"]}
         assert other.post(retry, json=body).status_code == 404
@@ -514,8 +521,7 @@ def test_failed_answer_save_can_retry_without_calling_model(db_env, monkeypatch)
         assert [m["role"] for m in restored] == ["user", "assistant"]
         assert restored[-1]["status"] == "completed"
         assert restored[-1]["content"] == result["answer"]
-        assert len(env.upstream.requests()) == 1
-        assert env.store.get_questions(TODAY) == 1
+        assert accounting() == before
 
 
 def test_clear_fences_background_reply_already_at_the_save_boundary(db_env, monkeypatch):

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""继续生成消息的独立测试。"""
+"""聊天服务测试。"""
 
-from core.chat_service import build_continue_message, prepare_api_messages,stream_reply
+from core.chat_service import prepare_api_messages, stream_reply
 import core.chat_service as chat_service
 from unittest.mock import Mock
 import pytest
@@ -14,37 +14,6 @@ from conftest import (
 )
 from core.usage_store import DailyUsageReadError
 from types import SimpleNamespace
-
-def test_uses_latest_user_message_and_removes_image_note():
-    history = [
-        {"role": "user", "content": "旧题目"},
-        {"role": "assistant", "content": "旧回答"},
-        {"role": "user", "content": "这是新题目\n[附图]"},
-        {"role": "assistant", "content": "尚未完成的回答"},
-    ]
-
-    result = build_continue_message(history, "[附图]")
-
-    assert result == "这是新题目\n（请继续完成上一条回答）"
-
-
-def test_no_user_message_returns_none():
-    assert build_continue_message([], "[附图]") is None
-    assert build_continue_message(
-        [{"role": "assistant", "content": "只有助手的回复"}],
-        "[附图]",
-    ) is None
-
-
-def test_latest_user_message_only_has_image_note():
-    history = [
-        {"role": "user", "content": "更早的题目"},
-        {"role": "user", "content": "[附图]"},
-        {"role": "assistant", "content": "尚未完成的回答"},
-    ]
-
-    assert build_continue_message(history, "[附图]") is None
-
 
 def test_prepare_api_messages_without_compression():
     history = [
@@ -176,7 +145,6 @@ def test_route_image_attaches_fresh_image(monkeypatch):
         image_state=image_state,
         previous_stage="summary",
         supports_vision=True,
-        force_continue=False,
         attach_image=True,
         image_note="[附图]",
     )
@@ -205,7 +173,6 @@ def test_route_image_clears_old_image_for_new_problem(monkeypatch):
         image_state={"path": "old.png", "fresh": False},
         previous_stage="summary",
         supports_vision=True,
-        force_continue=False,
         attach_image=True,
         image_note="[附图]",
     )
@@ -226,7 +193,6 @@ def test_route_image_rejects_text_client_and_keeps_pending_image():
         image_state=image_state,
         previous_stage="initial_hint",
         supports_vision=False,
-        force_continue=False,
         attach_image=True,
         image_note="[附图]",
     )
@@ -250,7 +216,6 @@ def test_route_image_read_failure_falls_back_to_text(monkeypatch):
         image_state={"path": "broken.png", "fresh": True},
         previous_stage="initial_hint",
         supports_vision=True,
-        force_continue=False,
         attach_image=True,
         image_note="[附图]",
     )
@@ -263,7 +228,7 @@ def test_route_image_read_failure_falls_back_to_text(monkeypatch):
     assert result["reject_message"] is None  # 提示错误，但仍允许发文字
 
 
-def test_route_image_skips_attachment_for_continue_or_text_only(monkeypatch):
+def test_route_image_skips_attachment_for_text_only(monkeypatch):
     def should_not_read_image(path):
         raise AssertionError("本轮不应该读取图片")
 
@@ -271,22 +236,20 @@ def test_route_image_skips_attachment_for_continue_or_text_only(monkeypatch):
     history = [{"role": "user", "content": "求解 x=1"}]
     image_state = {"path": "question.png", "fresh": True}
 
-    for force_continue, attach_image in [(True, True), (False, False)]:
-        result = chat_service.route_image_for_turn(
-            message="求解 x=1",
-            history=history,
-            image_state=image_state,
-            previous_stage="summary",
-            supports_vision=True,
-            force_continue=force_continue,
-            attach_image=attach_image,
-            image_note="[附图]",
-        )
+    result = chat_service.route_image_for_turn(
+        message="求解 x=1",
+        history=history,
+        image_state=image_state,
+        previous_stage="summary",
+        supports_vision=True,
+        attach_image=False,
+        image_note="[附图]",
+    )
 
-        assert result["history"] == history
-        assert result["image_data_url"] is None
-        assert result["image_state"] == image_state
-        assert result["reject_message"] is None
+    assert result["history"] == history
+    assert result["image_data_url"] is None
+    assert result["image_state"] == image_state
+    assert result["reject_message"] is None
 
 
 def test_prepare_user_message_preserves_normal_text():
@@ -1065,7 +1028,7 @@ def test_prepare_chat_turn_preserves_rejection_order(
 
 
 @pytest.mark.parametrize(
-    "scenario", ["send", "continue", "empty", "cleared"]
+    "scenario", ["send", "followup", "empty", "cleared"]
 )
 def test_run_chat_turn_without_gradio(scenario):
     usage = SimpleNamespace(total_tokens=40)
@@ -1106,17 +1069,10 @@ def test_run_chat_turn_without_gradio(scenario):
     ]
     initial_state = {"total_tokens": 10, "turns": 2}
     image_state = (
-        None if scenario == "empty"
+        None if scenario in ("empty", "followup")
         else {"path": "unused.png", "fresh": False}
     )
-    force_continue = scenario == "continue"
-    message = (
-        chat_service.build_continue_message(history, "[附图]")
-        if force_continue
-        else "   " if scenario == "empty"
-        else "2+2=?"
-    )
-
+    message = {"empty": "   ", "followup": "把上一步讲完"}.get(scenario, "2+2=?")
     events = chat_service.run_chat_turn(
         message=message,
         history=history,
@@ -1146,7 +1102,6 @@ def test_run_chat_turn_without_gradio(scenario):
         global_daily_limit=3000,
         image_only_prompt="请解答图中的题目。",
         image_note="[附图]",
-        force_continue=force_continue,
     )
 
     first = next(events)
@@ -1166,15 +1121,12 @@ def test_run_chat_turn_without_gradio(scenario):
     assert first["type"] == "ready"
     prepared = first["turn"]
     assert prepared["stage_state"]["stage"] == (
-        "full_solution" if force_continue else "initial_hint"
+        "targeted_hint" if scenario == "followup" else "initial_hint"
     )
     assert prepared["stage_state"]["hints"] == (
-        2 if force_continue else 0
+        1 if scenario == "followup" else 0
     )
-    assert prepared["image_state"] == (
-        image_state if force_continue
-        else {"path": None, "fresh": False}
-    )
+    assert prepared["image_state"] == {"path": None, "fresh": False}
 
     if scenario == "cleared":
         history_store.clear(username)

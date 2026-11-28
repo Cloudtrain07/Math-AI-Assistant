@@ -29,9 +29,6 @@ QUOTA_CHECK_FAILED_MSG = "⚠️ 每日额度暂时无法检查，请稍后重�
 # 提问事件写失败（数据库模式）：调用模型前拒绝本轮，不静默继续
 QUESTION_RECORD_FAILED_MSG = "⚠️ 提问记录暂时无法写入，请稍后重试。"
 
-# 继续生成没有可继续题目时的拒绝提示
-NO_CONTINUE_MSG = "💡 还没有可继续的题目，请先提问。"
-
 
 def format_usage(usage) -> str:
     """把 API 返回的 token 用量格式化为一行提示（含输入/输出拆分）。

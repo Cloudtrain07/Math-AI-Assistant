@@ -9,7 +9,7 @@
 export const HISTORY_LOAD_ERROR_TEXT =
   '⚠️ 聊天记录读取失败。服务端可能仍保留旧对话：点「重试」恢复后继续，或用「新对话」明确清空后再发送。'
 
-/** 恢复进行中或处于读取失败态时，锁定发送 / 继续生成类操作。 */
+/** 恢复进行中或处于读取失败态时，锁定发送操作。 */
 export function blockSendWhileHistoryBusy(
   historyLoading: boolean,
   historyError: string,

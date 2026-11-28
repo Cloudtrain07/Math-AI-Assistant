@@ -169,10 +169,10 @@ def test_same_generation_reconnects_twice_without_repeating_output_or_charges(db
         assert usage.get_used(TODAY, "user1") == usage.get_total(TODAY) == KNOWN_USAGE["total_tokens"]
 
 
-def test_killed_generation_restores_only_saved_prefix_until_explicit_continue(db_database, tmp_path):
+def test_killed_generation_restores_only_saved_prefix_until_student_followup(db_database, tmp_path):
     seed_accounts(db_database)
     prefix, tail = "已保存前缀。", "正常结束。"
-    turn_id, continuation_id = "hard-restart-original", "student-requested-continue"
+    turn_id, followup_id = "hard-restart-original", "student-requested-followup"
     gate = threading.Event()
     with _upstream([(prefix, 0), (tail, 0)], {(1, 1): gate}) as upstream:
         with _app_process(db_database, tmp_path, upstream) as (client, process):
@@ -205,8 +205,11 @@ def test_killed_generation_restores_only_saved_prefix_until_explicit_continue(db
             usage = DbUsageStore(db_database)
             assert usage.get_questions(TODAY) == 1
             assert usage.get_used(TODAY, "user1") == usage.get_total(TODAY) == 0
-            continued = _events(client, "/api/continue", {"generation_id": continuation_id, "background": True})
-            assert dict(continued)["done"]["answer"] == prefix + tail
+            followup = _events(client, "/api/chat", {**_create(followup_id), "message": "把上一步讲完"})
+            assert dict(followup)["start"]["message"] == "把上一步讲完"
+            assert dict(followup)["done"]["answer"] == prefix + tail
+            assert client.get(f"/api/chat/turn/{turn_id}").json()["messages"][-1]["content"] == prefix
+            assert client.get(f"/api/chat/turn/{followup_id}").json()["messages"][0]["content"] == "把上一步讲完"
             assert len(upstream.requests()) == 2
             assert usage.get_questions(TODAY) == 2
             assert usage.get_used(TODAY, "user1") == usage.get_total(TODAY) == KNOWN_USAGE["total_tokens"]

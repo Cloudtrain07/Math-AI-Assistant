@@ -20,21 +20,6 @@ from core.usage import (
 from core.ui_text import QUESTION_RECORD_FAILED_MSG
 from core.usage_store import DailyUsageReadError
 
-def build_continue_message(history: list[dict], image_note: str) -> str | None:
-    """根据最近一条用户消息，生成继续回答的指令。"""
-    for item in reversed(history):
-        content = item.get("content")
-        if item.get("role") != "user" or not isinstance(content, str) or not content.strip():
-            continue
-
-        last_user = content.replace(f"\n{image_note}", "").replace(image_note, "")
-        if not last_user:
-            return None
-        return f"{last_user}\n（请继续完成上一条回答）"
-
-    return None
-
-
 def prepare_api_messages(
     username: str,
     history: list[dict],
@@ -142,7 +127,6 @@ def route_image_for_turn(
     image_state: dict,
     previous_stage: str | None,
     supports_vision: bool,
-    force_continue: bool,
     attach_image: bool,
     image_note: str,
 ) -> dict:
@@ -156,7 +140,7 @@ def route_image_for_turn(
     image_path = image_state.get("path")
     fresh_image = bool(image_state.get("fresh"))
 
-    if image_path and not force_continue and attach_image:
+    if image_path and attach_image:
         if not fresh_image and (
             dialogue_state.explicitly_switches_problem(message)
             or (
@@ -653,7 +637,6 @@ def prepare_chat_turn(
     global_daily_limit: int,
     image_only_prompt: str,
     image_note: str,
-    force_continue: bool = False,
     attach_image: bool = True,
     turn_token: int | None = None,
     defer_question: bool = False,
@@ -675,9 +658,7 @@ def prepare_chat_turn(
 
     input_result = prepare_user_message(
         message=message,
-        has_pending_image=(
-            bool(new_image_state.get("path")) and not force_continue
-        ),
+        has_pending_image=bool(new_image_state.get("path")),
         max_message_len=max_message_len,
         image_only_prompt=image_only_prompt,
     )
@@ -735,7 +716,6 @@ def prepare_chat_turn(
         message,
         prepared_stage,
         has_history=bool(new_history),
-        force_continue=force_continue,
     )
     result["stage_state"] = new_stage
 
@@ -782,7 +762,6 @@ def prepare_chat_turn(
         supports_vision=bool(
             getattr(active_client, "supports_vision", False)
         ),
-        force_continue=force_continue,
         attach_image=attach_image,
         image_note=image_note,
     )
@@ -829,7 +808,6 @@ def run_chat_turn(
     global_daily_limit: int,
     image_only_prompt: str,
     image_note: str,
-    force_continue: bool = False,
     defer_question: bool = False,
     attach_image: bool = True,
     turn_token: int | None = None,
@@ -863,7 +841,6 @@ def run_chat_turn(
         global_daily_limit=global_daily_limit,
         image_only_prompt=image_only_prompt,
         image_note=image_note,
-        force_continue=force_continue,
         defer_question=defer_question,
         attach_image=attach_image,
         turn_token=turn_token,

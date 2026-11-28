@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   adminResetPassword,
-  continueChat,
   fetchAdminStats,
   fetchHistory,
   fetchTurn,
@@ -151,7 +150,7 @@ describe('管理员接口', () => {
   })
 })
 
-describe('聊天/继续生成的 HTTP 400 提示', () => {
+describe('聊天请求的 HTTP 400 提示', () => {
   const settings = {
     mode: '互动模式',
     level: '高中',
@@ -176,7 +175,7 @@ describe('聊天/继续生成的 HTTP 400 提示', () => {
     ).rejects.toThrow('最大输出 token必须是整数，不接受 true/false')
   })
 
-  it('continueChat：400 的字符串 detail 直接展示', async () => {
+  it('streamChat：400 的字符串 detail 直接展示', async () => {
     const fetchMock = vi.fn(async () =>
       new Response(JSON.stringify({ detail: '最大等待时间需在 15–7200 之间，请修改后重试' }), {
         status: 400,
@@ -184,7 +183,7 @@ describe('聊天/继续生成的 HTTP 400 提示', () => {
     )
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(continueChat(settings, {})).rejects.toThrow('最大等待时间需在 15–7200 之间')
+    await expect(streamChat('把上一步讲完', settings, {})).rejects.toThrow('最大等待时间需在 15–7200 之间')
   })
 
   it('没有可读 detail 时保留通用错误；401 仍提示重新登录', async () => {

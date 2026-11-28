@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""界面设置接口与继续生成测试：双服务商路由、串台隔离、非法设置拒绝、
-服务端历史继续生成、清空交错与 busy 共享。
+"""界面设置接口测试：双服务商路由、串台隔离、非法设置拒绝、
+服务端历史、清空交错与 busy 保护。
 
 全部使用假客户端与内存存储，不调用真实模型，不读取真实配置。
 """
@@ -72,7 +72,7 @@ class GateClient:
         try:
             self.started.set()
             assert self.release.wait(timeout=10)
-            yield "继续生成的回答", None, SimpleNamespace(
+            yield "普通追问的回答", None, SimpleNamespace(
                 total_tokens=7, prompt_tokens=3, completion_tokens=4
             ), "stop"
         finally:
@@ -642,9 +642,9 @@ def test_no_clients_default_request_keeps_no_client_hint(monkeypatch, tmp_path):
     assert events[0][1]["status"] == "no_client"
     assert "未找到可用的 API Key" in events[0][1]["message"]
 
-    # busy 已释放：继续生成可正常走到 no_continue（而非 busy）
-    events = parse_sse(tc.post("/api/continue", json={}).text)
-    assert events[0][1]["status"] == "no_continue"
+    # busy 已释放：再次发送仍报告缺少客户端。
+    events = parse_sse(tc.post("/api/chat", json={"message": "你好"}).text)
+    assert events[0][1]["status"] == "no_client"
 
     # 显式选择清单内但没有客户端的服务商：明确拒绝，不静默回退
     resp = tc.post("/api/chat", json={"message": "你好", "provider_id": "deepseek"})
@@ -718,7 +718,7 @@ def test_empty_string_settings_are_invalid_not_default(two_provider_env, extra):
 
 
 def test_explicit_invalid_level_rejected_default_uses_account(two_provider_env):
-    """显式非法学段 400；缺省学段按账号配置；校验同样覆盖继续生成。"""
+    """显式非法学段 400；缺省学段按账号配置。"""
     tc, runtime, clients = two_provider_env
     username = API_TEST_ACCOUNTS[0]["username"]
     _save_history(
@@ -734,8 +734,6 @@ def test_explicit_invalid_level_rejected_default_uses_account(two_provider_env):
     assert resp.status_code == 400
     assert "学段" in resp.json()["detail"]
 
-    resp = tc.post("/api/continue", json={"level": "博士"})
-    assert resp.status_code == 400
     assert not clients["alpha"].calls
 
     # 缺省学段：取账号配置的 高中
@@ -744,15 +742,7 @@ def test_explicit_invalid_level_rejected_default_uses_account(two_provider_env):
     assert "用户学段：高中" in clients["alpha"].calls[0]["messages"][0]["content"]
 
 
-def test_continue_rejects_invalid_provider(two_provider_env):
-    """继续生成与普通发送共用同一设置校验。"""
-    tc, _, clients = two_provider_env
-    resp = tc.post("/api/continue", json={"provider_id": "nope"})
-    assert resp.status_code == 400
-    assert all(len(c.calls) == 0 for c in clients.values())
-
-
-# ===================== 继续生成 =====================
+# ===================== 普通追问 =====================
 
 
 def parse_sse(raw: str) -> list[tuple[str, dict | None]]:
@@ -778,77 +768,8 @@ def _save_history(runtime, username: str, messages: list[dict]) -> None:
     store.save(messages, username=username, turn_token=store.start_turn(username))
 
 
-def test_continue_without_history_rejected_no_model_call(two_provider_env):
-    """无可继续题目：no_continue 拒绝、不调用模型、busy 随之释放。"""
-    tc, _, clients = two_provider_env
-    resp = tc.post("/api/continue", json={})
-    assert resp.status_code == 200
-    events = parse_sse(resp.text)
-    assert len(events) == 1
-    assert events[0][0] == "rejected"
-    assert events[0][1]["status"] == "no_continue"
-    assert "还没有可继续的题目" in events[0][1]["message"]
-    assert all(len(c.calls) == 0 for c in clients.values())
-
-    # busy 未被泄漏：后续正常发送可完成
-    done_events = parse_sse(tc.post("/api/chat", json={"message": "新问题"}).text)
-    assert done_events[-1][0] == "done"
-
-
-def test_continue_uses_server_history_and_force_continue(two_provider_env):
-    """继续生成走服务端历史 + build_continue_message + force_continue 语义。
-
-    前端不提交任何历史；指令由服务端构造（末条用户消息 + 继续指令）；
-    互动模式下阶段保持不变（普通发送会推进到 targeted_hint）。
-    """
-    tc, runtime, clients = two_provider_env
-    username = API_TEST_ACCOUNTS[0]["username"]
-    _save_history(
-        runtime,
-        username,
-        [
-            {"role": "user", "content": "解方程 x+1=2"},
-            {"role": "assistant", "content": "$x=1$"},
-        ],
-    )
-
-    resp = tc.post("/api/continue", json={})
-    events = parse_sse(resp.text)
-    assert events[0][0] == "start"
-    assert events[0][1]["message"] == "解方程 x+1=2\n（请继续完成上一条回答）"
-    assert events[-1][0] == "done"
-
-    call = clients["alpha"].calls[0]
-    contents = [m["content"] for m in call["messages"]]
-    assert contents[-1] == "解方程 x+1=2\n（请继续完成上一条回答）"
-    assert "解方程 x+1=2" in contents[:-1]  # 服务端历史进入上下文
-    system = call["messages"][0]["content"]
-    assert "当前阶段：初始提示" in system  # force_continue 保持当前阶段
-
-    # 回答已按普通发送语义保存进服务端历史
-    assert [m["content"] for m in runtime.history_store.load(username)] == [
-        "解方程 x+1=2",
-        "$x=1$",
-        "解方程 x+1=2\n（请继续完成上一条回答）",
-        "alpha 的回答：$x=1$",
-    ]
-
-
-def test_continue_rejected_when_busy(two_provider_env):
-    """继续生成与普通发送共享同账号 busy 保护。"""
-    tc, runtime, _ = two_provider_env
-    registry = tc.app.state.registry
-    username = API_TEST_ACCOUNTS[0]["username"]
-    assert registry.try_acquire(username) is True
-    resp = tc.post("/api/continue", json={})
-    events = parse_sse(resp.text)
-    assert events[0][0] == "rejected"
-    assert events[0][1]["status"] == "busy"
-    registry.release(username)
-
-
-def test_clear_during_continue_discards_stale_state(monkeypatch, tmp_path):
-    """清空与继续生成交错：旧请求完成时不得恢复磁盘或内存历史。"""
+def test_clear_during_followup_discards_stale_state(monkeypatch, tmp_path):
+    """清空与普通追问交错：旧请求完成时不得恢复磁盘或内存历史。"""
     monkeypatch.setenv("ALPHA_API_KEY", "key-alpha")
     monkeypatch.delenv("BETA_API_KEY", raising=False)
     providers = [TWO_PROVIDERS[0]]
@@ -890,11 +811,11 @@ def test_clear_during_continue_discards_stale_state(monkeypatch, tmp_path):
 
     box: dict = {}
 
-    def run_continue():
-        resp = tc1.post("/api/continue", json={})
+    def run_followup():
+        resp = tc1.post("/api/chat", json={"message": "把上一步讲完"})
         box["events"] = parse_sse(resp.text)
 
-    thread = threading.Thread(target=run_continue)
+    thread = threading.Thread(target=run_followup)
     thread.start()
     assert gate.started.wait(timeout=5)
 
@@ -962,14 +883,14 @@ def test_chat_without_override_uses_injected_settings(two_provider_env):
     assert call["max_wait_seconds"] == 10
 
 
-def test_continue_sends_resolved_web_limits(two_provider_env):
-    """继续生成与普通发送共用同一校验与解析：覆盖值同样生效。"""
+def test_followup_sends_resolved_web_limits(two_provider_env):
+    """普通追问也会把本轮覆盖值传给模型。"""
     tc, runtime, clients = two_provider_env
     username = API_TEST_ACCOUNTS[0]["username"]
     _save_history(runtime, username, [{"role": "user", "content": "解方程 x+1=2"}])
     resp = tc.post(
-        "/api/continue",
-        json={"max_output_tokens": 48000, "max_wait_seconds": 900},
+        "/api/chat",
+        json={"message": "把上一步讲完", "max_output_tokens": 48000, "max_wait_seconds": 900},
     )
     assert resp.status_code == 200
     call = clients["alpha"].calls[-1]
@@ -1058,7 +979,7 @@ def test_conversation_presets_persist_and_reset(two_provider_env, tmp_path):
     login(tc, alice)
     assert tc.get("/api/history").json()["preset"] == first
     assert len(tc.get("/api/history").json()["history"]) == 6
-    assert parse_sse(tc.post("/api/continue", json={}).text)[-1][0] == "done"
+    assert parse_sse(tc.post("/api/chat", json={"message": "把上一步讲完"}).text)[-1][0] == "done"
     assert clients["alpha"].calls[-1]["messages"][0]["content"].startswith(saved.system_prompt)
 
     tc_bob = TestClient(restarted)
@@ -1071,12 +992,11 @@ def test_conversation_presets_persist_and_reset(two_provider_env, tmp_path):
     exam = {"level": "初中", "mode": "解答模式"}
     for message, selection, answer_only in (
         ("解分式方程 2/(x-1)=x/(x-1)。这题只给答案", exam, True),
-        (None, {}, True),
+        ("上一步的结果呢？这题只给答案", {}, True),
+        ("上一步为什么这样算？", {}, False),
         ("换一道题：等腰三角形 ABC 中，AD 平分顶角，D 在 BC 上。证明 BD=DC。", {}, False),
     ):
-        path = "/api/chat" if message is not None else "/api/continue"
-        body = {"message": message} if message is not None else {}
-        events = parse_sse(tc.post(path, json={**body, **selection, "answer_style": "旧版任意值"}).text)
+        events = parse_sse(tc.post("/api/chat", json={"message": message, **selection, "answer_style": "旧版任意值"}).text)
         assert events[0][1]["preset"] == exam
         assert events[-1][0] == "done"
         system = clients["alpha"].calls[-1]["messages"][0]["content"]
@@ -1087,11 +1007,16 @@ def test_conversation_presets_persist_and_reset(two_provider_env, tmp_path):
     assert tc_bob.get("/api/history").json()["preset"] is None
 
 
-def test_legacy_history_can_choose_preset_when_continuing(two_provider_env, tmp_path):
+def test_legacy_history_can_choose_preset_on_followup(two_provider_env, tmp_path):
     _, runtime, clients = two_provider_env
     runtime.history_store = HistoryStore(tmp_path / "legacy")
     alice = API_TEST_ACCOUNTS[0]
-    old = [{"role": "user", "content": "证明三角形的内角和"}]
+    old = [
+        {"role": "user", "content": "证明三角形的内角和"},
+        {"role": "assistant", "content": "先画辅助线"},
+        {"role": "user", "content": "证明三角形的内角和\n（请继续完成上一条回答）"},
+        {"role": "assistant", "content": "利用平行线的性质"},
+    ]
     _save_history(runtime, alice["username"], old)
     tc = TestClient(create_api_app(runtime))
     login(tc, alice)
@@ -1099,7 +1024,7 @@ def test_legacy_history_can_choose_preset_when_continuing(two_provider_env, tmp_
     assert result["history"] == old and result["preset"] is None
 
     choice = {"level": "初中", "mode": "解答模式"}
-    events = parse_sse(tc.post("/api/continue", json=choice).text)
+    events = parse_sse(tc.post("/api/chat", json={"message": "把上一步讲完", **choice}).text)
     assert events[0][1]["preset"] == choice
-    assert tc.get("/api/history").json()["history"][0] == old[0]
+    assert tc.get("/api/history").json()["history"][:len(old)] == old
     assert "【标准解答】" in clients["alpha"].calls[-1]["messages"][0]["content"]

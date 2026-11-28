@@ -10,7 +10,6 @@ import {
   attachGeneration,
   stopGeneration,
   clearConversation,
-  continueChat,
   fetchHistory,
   fetchTurn,
   fetchMe,
@@ -425,6 +424,8 @@ function showComposerError(message: string) {
 
 watch(composerVisible, () => void nextTick(autosizeComposer))
 
+const interruptedNotice = '回答已中断，可发送追问'
+
 let controller: AbortController | null = null
 let generationId: string | null = null
 let stopRequested = false
@@ -710,7 +711,7 @@ function onThinkingSummaryClick(event: MouseEvent) {
   }, 0)
 }
 
-// ---- 发送与流式接收：普通发送与继续生成共享设置、busy 与收尾处理 ----
+// ---- 发送与流式接收：普通发送与自动接回 ----
 
 function startElapsedTimer() {
   elapsedSeconds.value = 0
@@ -795,7 +796,7 @@ function currentTurnSettings(limits: ResolvedWebLimits): TurnSettings {
 }
 
 async function runTurn(
-  kind: 'chat' | 'continue' | 'resume',
+  kind: 'chat' | 'resume',
   text = '',
   resumeId = '',
   { preserveDraft = false } = {},
@@ -807,8 +808,7 @@ async function runTurn(
   // 请求开始前验证覆盖值：无效时不进入发送流程、不清空输入草稿
   const limits = kind === 'resume' ? { maxOutputTokens: null, maxWaitSeconds: null } : resolveWebLimits()
   if ('error' in limits) {
-    if (kind === 'chat') showComposerError(limits.error)
-    else setStatus(limits.error, 'error')
+    showComposerError(limits.error)
     return
   }
   composerError.value = ''
@@ -824,7 +824,7 @@ async function runTurn(
     reasoning: '',
     done: false,
   })
-  // 气泡在 start 事件后才显示：被拒（含无可继续题目）时不显示任何气泡
+  // 气泡在 start 事件后才显示：被拒时不显示任何气泡
   activeAssistant.value = assistant
   let assistantShown = !!existingAssistant
   const showBubbles = (userContent: string, imageUrl?: string) => {
@@ -935,7 +935,6 @@ async function runTurn(
     let result
     try {
       result = kind === 'chat' ? await streamChat(text, requestSettings, handlers)
-        : kind === 'continue' ? await continueChat(requestSettings, handlers)
         : await attachGeneration(generationId, handlers)
     } catch (err) {
       if (err instanceof TurnHttpError && err.status !== 404) throw err
@@ -977,6 +976,7 @@ async function runTurn(
         messages.value.splice(messages.value.indexOf(assistant), 1)
       } else if (assistantShown) {
         assistant.done = true
+        if (result.payload.status === 'stopped' && (assistant.content || assistant.reasoning)) assistant.turnStatus = 'interrupted'
         if (assistant.content || assistant.reasoning) assistant.speedSummary = `未完成 · ${liveSummary(assistant)}`
       }
       if (!accepted.value && kind === 'chat' && !stopRequested) showComposerError(result.payload.message)
@@ -990,15 +990,13 @@ async function runTurn(
       if (d.save_status === 'failed' && d.turn_id) assistant.retrySaveTurnId = d.turn_id
       assistant.speedSummary = (d.error ? '未完成 · ' : '') + (formatAvgSpeed(d) || (d.completion_tokens != null ? `输出${d.tok_s_estimated ? '约 ' : ' '}${d.completion_tokens} tokens` : ''))
       // done ≠ 全部成功：状态种类由结构化字段判定（模型错误/空回答/截断/保存失败/stale/用量失败）
-      setStatus([d.generation_status === 'interrupted' ? '回答已中断，可手动继续生成。' : '', composeNotice(d), previewUnavailable ? '图片预览未能保留，刷新后无法恢复这张图片。' : ''].filter(Boolean).join('\n'), (previewUnavailable || d.generation_status === 'interrupted') && classifyDone(d) === 'success' ? 'warn' : classifyDone(d))
+      setStatus([d.generation_status === 'interrupted' && d.error !== interruptedNotice ? interruptedNotice : '', composeNotice(d), previewUnavailable ? '图片预览未能保留，刷新后无法恢复这张图片。' : ''].filter(Boolean).join('\n'), (previewUnavailable || d.generation_status === 'interrupted') && classifyDone(d) === 'success' ? 'warn' : classifyDone(d))
       usageText.value = [d.cumulative_usage, composeDaily(d)]
         .filter(Boolean)
         .join('\n')
       // 普通发送后按核心的图片状态同步缩略图：保留（标记已发送）或被消费/丢弃
-      if (kind === 'chat' || kind === 'resume') {
-        if (!d.image_kept) discardPendingImage()
-        else if (pendingImage.value) pendingImage.value.sent = true
-      }
+      if (!d.image_kept) discardPendingImage()
+      else if (pendingImage.value) pendingImage.value.sent = true
       await nextTick(scrollToBottom)
     }
   } catch (err) {
@@ -1023,7 +1021,7 @@ async function runTurn(
           assistant.turnStatus = saved.status
           if (saved.retry_save_available) assistant.retrySaveTurnId = saved.turn_id
           assistant.done = true
-          setStatus(saved.status === 'interrupted' ? '回答已中断，可手动继续生成。' : saved.status === 'completed' ? '已恢复保存的回答。' : '已恢复本轮记录。', saved.status === 'interrupted' ? 'warn' : 'info')
+          setStatus(saved.status === 'interrupted' ? interruptedNotice : saved.status === 'completed' ? '已恢复保存的回答。' : '已恢复本轮记录。', saved.status === 'interrupted' ? 'warn' : 'info')
         } else reconcileHistory = true
       } catch (lookupError) {
         assistant.done = true
@@ -1093,14 +1091,6 @@ function onComposerKey(event: KeyboardEvent) {
   // 阻止 Enter 在 textarea 中插入换行后再发送
   event.preventDefault()
   send()
-}
-
-function continueTurn() {
-  if (mobile.value && !preset.value && !composerVisible.value) {
-    toggleComposer(true)
-    return
-  }
-  runTurn('continue')
 }
 
 // ---- 新对话（二次确认，与现有界面一致） ----
@@ -1290,7 +1280,7 @@ async function onClearClick() {
             />
           </label>
           <p class="panel-hint">
-            两项留空沿用服务器配置，填写后用于发送与继续生成，刷新后复位。最大输出 token 可填 {{ OUTPUT_TOKENS_BOUNDS.min }}–{{ OUTPUT_TOKENS_BOUNDS.max }}。
+            两项留空沿用服务器配置，填写后用于接下来的发送，刷新后复位。最大输出 token 可填 {{ OUTPUT_TOKENS_BOUNDS.min }}–{{ OUTPUT_TOKENS_BOUNDS.max }}。
           </p>
           <label class="thinking-translation-setting">
             <span><input type="checkbox" :checked="autoTranslateThinking" @change="setThinkingTranslation" /> 自动翻译思考</span>
@@ -1319,7 +1309,7 @@ async function onClearClick() {
           <span class="mark" aria-hidden="true">∑</span>
           <p>输入数学问题开始提问。</p>
         </div>
-        <template v-for="(msg, i) in messages" :key="messageKey(msg)">
+        <template v-for="msg in messages" :key="messageKey(msg)">
           <div v-if="msg.role === 'user'" class="msg user">
             <button class="chip copy-chip" type="button" @click="onCopy(msg, msg.content)">
               <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 7V4h9v9h-3M4 7h9v9H4z" /></svg>
@@ -1369,7 +1359,7 @@ async function onClearClick() {
               <p v-if="stopError" class="turn-error" role="alert">{{ stopError }}</p>
             </div>
             <div v-if="msg.speedSummary" class="gen-speed">{{ msg.speedSummary }}</div>
-            <div v-if="msg.turnStatus === 'interrupted'" class="gen-speed" role="status">回答已中断，可手动继续生成。</div>
+            <div v-if="msg.turnStatus === 'interrupted'" class="gen-speed" role="status">{{ interruptedNotice }}</div>
             <div v-if="msg.retrySaveTurnId || msg.retrySaveMessage" class="msg-actions" role="status">
               <span>{{ msg.retrySaveMessage || '回答未保存到聊天记录。' }}</span>
               <button v-if="msg.retrySaveTurnId" class="chip" type="button"
@@ -1377,18 +1367,11 @@ async function onClearClick() {
                 {{ msg.retryingSave ? '正在保存…' : '重试保存' }}
               </button>
             </div>
-            <div v-if="msg.content || (mobile && !sending && i === messages.length - 1)" class="msg-actions">
-              <button v-if="msg.content" class="chip copy-chip" type="button" @click="onCopy(msg, msg.content)">
+            <div v-if="msg.content" class="msg-actions">
+              <button class="chip copy-chip" type="button" @click="onCopy(msg, msg.content)">
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M7 7V4h9v9h-3M4 7h9v9H4z" /></svg>
                 {{ msg.copied ? '已复制' : '复制' }}
               </button>
-              <button
-                v-if="mobile && !sending && i === messages.length - 1"
-                class="chip"
-                type="button"
-                :disabled="historyBusy || removingImage"
-                @click="continueTurn"
-              >{{ preset ? '继续生成' : '设置后继续' }}</button>
             </div>
           </div>
         </template>
@@ -1526,17 +1509,6 @@ async function onClearClick() {
           @keydown="onComposerKey"
           @input="autosizeComposer"
         ></textarea>
-        <button
-          v-if="!sending && (!mobile || (!preset && hasConversation))"
-          class="btn ghost continue"
-          :disabled="sending || removingImage || historyBusy"
-          @click="continueTurn"
-        >
-          <svg viewBox="0 0 20 20" aria-hidden="true">
-            <path d="M7.5 5.5l7 4.5-7 4.5z" />
-          </svg>
-          继续生成
-        </button>
         <button v-if="sending && (!mobile || !accepted)" class="btn danger-btn" @click="stopStreaming">
           <svg viewBox="0 0 20 20" aria-hidden="true">
             <rect x="5.5" y="5.5" width="9" height="9" rx="1.5" />
@@ -1792,7 +1764,7 @@ select {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 页头操作按钮成组：桌面端与原样一致，手机端整组换到「新对话 / 继续生成」并排的一行 */
+/* 页头操作按钮成组：桌面端与原样一致，手机端整组换到独立一行 */
 .user-actions {
   display: flex;
   align-items: center;
@@ -2289,12 +2261,6 @@ select {
 .send svg {
   width: 15px;
   height: 15px;
-}
-.continue {
-  height: 38px;
-  padding: 0 12px;
-  white-space: nowrap;
-  background: var(--surface);
 }
 
 /* 回到底部：跟随输入卡这一悬浮层，贴在它上方右侧，不覆盖输入区 */

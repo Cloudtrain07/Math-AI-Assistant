@@ -61,7 +61,7 @@ export interface TeachingPreset {
 }
 
 export interface StartPayload {
-  /** 本轮消息原文；继续生成时为服务端构造的继续指令，仅用于展示 */
+  /** 本轮用户消息原文 */
   message: string
   preset?: TeachingPreset
   preview_id?: string
@@ -69,7 +69,7 @@ export interface StartPayload {
   turn_id?: string
 }
 
-/** 单轮界面设置：随聊天/继续生成请求提交，后端验证后选择对应客户端。
+/** 单轮界面设置：随聊天请求提交，后端验证后选择对应客户端。
  * reasoning_effort 为 null 表示当前模型不提供思考强度（后端按缺省处理）；
  * 两个覆盖值为 null 表示留空、沿用服务器 .env 配置，仅作用于本轮请求 */
 export interface TurnSettings {
@@ -253,7 +253,7 @@ export class TurnHttpError extends Error {
 }
 
 /**
- * 消费一轮聊天的 SSE 流（/api/chat 与 /api/continue 共用）。
+ * 消费一轮聊天的 SSE 流（/api/chat）。
  * - 网络错误 / HTTP 非 2xx：抛出异常（含可展示信息）；
  * - 被拒：返回 { kind: 'rejected', ... }；
  * - 正常收尾：返回 { kind: 'done', payload }；
@@ -396,25 +396,6 @@ export async function streamChat(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-    signal: handlers.signal,
-  })
-  return consumeTurnStream(resp, handlers)
-}
-
-/**
- * 继续生成：不带消息文本，服务端按服务端历史构造继续指令
- * （复用普通发送的核心流程、busy 保护与用量结算）。
- */
-export async function continueChat(
-  settings: TurnSettings,
-  handlers: StreamHandlers & { signal?: AbortSignal; generationId?: string },
-): Promise<
-  { kind: 'done'; payload: DonePayload } | { kind: 'rejected'; payload: RejectedPayload }
-> {
-  const resp = await fetch('/api/continue', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...settings, ...(handlers.generationId ? { background: true, generation_id: handlers.generationId } : {}) }),
     signal: handlers.signal,
   })
   return consumeTurnStream(resp, handlers)

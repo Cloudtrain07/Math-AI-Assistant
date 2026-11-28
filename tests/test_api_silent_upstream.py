@@ -8,7 +8,7 @@
   间隔产出（改前这些时段为零字节，隧道会被代理空闲读超时掐断）；
 - 停止/断连：假上游观测到连接断开（上游被取消）、busy 随之释放、
   未完成的回答不写入历史；
-- 已保存历史：继续生成以服务端历史构造指令并正常收尾；
+- 已保存历史：普通追问复用服务端历史并正常收尾；
 - 真实 uvicorn 的转发头信任边界：回环代理的 X-Forwarded-Proto 被采纳
   （Cookie 带 Secure）、X-Forwarded-For 改写来源（local_admin=False）。
 """
@@ -237,11 +237,11 @@ def test_disconnect_cancels_upstream_releases_busy_keeps_history_clean(tmp_path)
             assert "中断后的新问题" in saved[0]["content"]
 
 
-# ===================== 已保存历史：继续生成 =====================
+# ===================== 已保存历史：普通追问 =====================
 
 
-def test_continue_uses_server_side_history(tmp_path):
-    """继续生成：指令由服务端按已保存历史构造，第二轮正常收尾并保存。"""
+def test_followup_uses_server_side_history(tmp_path):
+    """普通追问使用已保存的历史，第二轮正常收尾并保存。"""
     upstream = FakeUpstream(
         {
             "pieces": [
@@ -258,23 +258,23 @@ def test_continue_uses_server_side_history(tmp_path):
             first = client.post("/api/chat", json={"message": "解方程 x+1=2"})
             assert "event: done" in first.text
 
-            resp = client.post("/api/continue", json={})
+            resp = client.post("/api/chat", json={"message": "把上一步讲完"})
             assert resp.status_code == 200
             text = resp.text
             assert "event: start" in text
-            assert "（请继续完成上一条回答）" in text  # 服务端构造的继续指令
+            assert "把上一步讲完" in text
             assert "event: done" in text
             assert '"save_status": "saved"' in text
 
-            # 假上游收到两轮请求；第二轮最后一条消息是继续指令，携带第一问上下文
+            # 假上游收到两轮请求；第二轮保留学生原文，并携带第一问上下文
             assert len(upstream.state.bodies) == 2
             second_messages = upstream.state.bodies[1]["messages"]
-            assert second_messages[-1]["content"].endswith("（请继续完成上一条回答）")
-            assert "解方程 x+1=2" in second_messages[-1]["content"]
+            assert second_messages[-1] == {"role": "user", "content": "把上一步讲完"}
+            assert {"role": "user", "content": "解方程 x+1=2"} in second_messages[:-1]
 
             history = client.get("/api/history").json()["history"]
-            assert len(history) == 4  # 问 / 答 / 继续指令 / 续答
-            assert "请继续完成上一条回答" in history[2]["content"]
+            assert len(history) == 4  # 问 / 答 / 追问 / 回答
+            assert history[2]["content"] == "把上一步讲完"
             assert "继续补充" in history[3]["content"]
 
 

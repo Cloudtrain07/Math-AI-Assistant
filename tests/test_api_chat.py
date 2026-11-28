@@ -698,27 +698,14 @@ def test_invalid_web_limits_rejected_before_model_call(env, payload):
     assert len(fake.calls) == calls_before
 
 
-def test_continue_accepts_web_limits(env):
-    """继续生成同样携带覆盖值。"""
-    tc, _, fake, _, _ = env
-    status, _ = _chat(tc, "第一题")
-    assert status == 200
-    resp = tc.post(
-        "/api/continue", json={"max_output_tokens": 600000, "max_wait_seconds": 900}
-    )
-    assert resp.status_code == 200
-    assert fake.limit_calls[-1] == {"max_tokens": 600000, "max_wait_seconds": 900}
-
-
 @pytest.mark.parametrize(
     "path,payload",
     [
         pytest.param("/api/chat", {"message": "题目", "generation_id": ""}, id="empty-chat"),
-        pytest.param("/api/continue", {"generation_id": "a" * 101}, id="too-long-continue"),
+        pytest.param("/api/chat", {"message": "题目", "generation_id": "a" * 101}, id="too-long-chat"),
         pytest.param("/api/chat", {"action": "attach", "generation_id": "é"}, id="non-ascii-attach"),
         pytest.param("/api/chat", {"action": "stop", "generation_id": "a/b"}, id="punctuation-stop"),
         pytest.param("/api/chat", {"message": "题目", "background": True}, id="missing-background-chat"),
-        pytest.param("/api/continue", {"background": True}, id="missing-background-continue"),
         pytest.param("/api/chat", {"action": "attach"}, id="missing-attach"),
         pytest.param("/api/chat", {"action": "stop"}, id="missing-stop"),
     ],
@@ -740,3 +727,12 @@ def test_background_generation_id_accepts_boundary_lengths(env, generation_id):
     assert response.status_code == 200
     assert parse_sse(response.text)[-1] == events[-1]
     assert len(fake.calls) == 1
+
+
+def test_removed_continue_post_does_not_call_model(env):
+    tc, _, fake, _, _ = env
+    assert _chat(tc, "解方程 x+1=2")[0] == 200
+    before = len(fake.calls)
+    response = tc.post("/api/continue", json={"generation_id": "old-route", "background": True})
+    assert response.status_code in (404, 405)
+    assert len(fake.calls) == before == 1

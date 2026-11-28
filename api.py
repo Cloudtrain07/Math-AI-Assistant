@@ -160,7 +160,6 @@ from core.ui_text import (
     DAILY_STATS_FAILED_MSG,
     IMAGE_NOTE,
     IMAGE_ONLY_PROMPT,
-    NO_CONTINUE_MSG,
     QUOTA_CHECK_FAILED_MSG,
     RESTORE_FAILED_MSG,
     SAVE_FAILED_MSG,
@@ -860,12 +859,6 @@ class ChatBody(TurnSettings):
     image_id: str | None = None
 
 
-class ContinueBody(TurnSettings):
-    """继续生成：不带消息文本，指令由服务端按服务端历史构造。"""
-    generation_id: str | None = None
-    background: bool = False
-
-
 def _validate_generation_id(generation_id: str | None) -> None:
     if (
         not generation_id
@@ -1094,11 +1087,10 @@ def chat_event_stream(
     runtime: AppRuntime,
     registry: ChatRegistry,
     username: str,
-    body: TurnSettings,
+    body: ChatBody,
     ip: str,
     resolved: dict,
     *,
-    force_continue: bool = False,
     image_id: str | None = None,
     turn_abort: TurnAbort | None = None,
     start_lock=None,
@@ -1110,11 +1102,6 @@ def chat_event_stream(
 
     生成期间若账号被清空（epoch 变化），完成时不写回内存状态，
     done 的会话累计改按清空后的状态显示；磁盘侧由核心保存标记判 stale。
-
-    force_continue=True 时为「继续生成」：在 begin_turn 取得的服务端状态上
-    用 build_continue_message 构造指令并向核心传 force_continue，与普通发送
-    共享 busy、清空守卫、SSE、用量结算与保存；无可继续题目以 no_continue
-    拒绝且不调用模型。
 
     图片接入：image_id 非空时（普通发送且前端已上传），在本轮开始后经
     mount_pending_image 于注册表锁内重新验证索引有效性再挂到账号图片
@@ -1225,7 +1212,7 @@ def chat_event_stream(
                         raise ValueError("invalid image")
                     db_image = {"id": str(uuid.uuid4()), "mime_type": mime, "data": raw, "width": width, "height": height}
                     turn_image_state = {"path": db_image["id"], "data": raw, "fresh": True}
-                elif state.active_image_id and not force_continue:
+                elif state.active_image_id:
                     image = runtime.chat_store.get_image(username, state.active_image_id)
                     if not image:
                         raise ValueError("missing image")
@@ -1236,14 +1223,7 @@ def chat_event_stream(
                 yield _sse("rejected", {"status": "image_or_history_read_failed", "message": "⚠️ 图片或会话读取失败，请重试。"})
                 return
 
-        if force_continue:
-            message = chat_service.build_continue_message(state.history, IMAGE_NOTE)
-            if message is None:
-                yield _sse("rejected", {"status": "no_continue", "message": NO_CONTINUE_MSG})
-                return
-        else:
-            message = body.message
-
+        message = body.message
         if preset is None:
             level = body.level
             if level is None:
@@ -1290,7 +1270,6 @@ def chat_event_stream(
             image_only_prompt=IMAGE_ONLY_PROMPT,
             image_note=IMAGE_NOTE,
             turn_token=turn_token,
-            force_continue=force_continue,
             defer_question=db_mode,
             max_output_tokens=resolved["max_output_tokens"],
             max_wait_seconds=resolved["max_wait_seconds"],
@@ -1316,7 +1295,6 @@ def chat_event_stream(
             if event_type == "ready":
                 if turn_abort is not None and turn_abort.event.is_set():
                     return
-                # start 携带本轮消息原文，供前端展示继续生成的指令
                 if preset is None:
                     preset = ConversationPreset(level, mode, turn["opening_prompt"])
                 if db_mode:
@@ -1327,7 +1305,7 @@ def chat_event_stream(
                             preset={"level": preset.level, "mode": preset.mode, "system_prompt": preset.system_prompt},
                             stage_state=turn["stage_state"], image=db_image,
                             inherit_image=bool(turn["image_data_url"]) and db_image is None,
-                            detach_image=bool(state.active_image_id and not force_continue and not turn["image_state"].get("path")),
+                            detach_image=bool(state.active_image_id and not turn["image_state"].get("path")),
                             event_date=datetime.date.today().isoformat(),
                         )
                     except DatabaseError:
@@ -2204,7 +2182,7 @@ def create_api_app(
                             retry_available = (username, body.generation_id) in app.state.failed_replies.items
                     yield _sse("done", {"answer": answer, "reasoning_text": reasoning,
                         "turn_id": body.generation_id, "generation_status": recovered["status"],
-                        "error": "生成中断，请继续生成。" if recovered["status"] == "interrupted" else "",
+                        "error": "回答已中断，可发送追问" if recovered["status"] == "interrupted" else "",
                         "truncated": False, "empty_reply": not answer,
                         "save_status": "failed" if retry_available else "saved",
                         "save_note": SAVE_FAILED_MSG if retry_available else "",
@@ -2245,44 +2223,6 @@ def create_api_app(
                 ip,
                 resolved,
                 image_id=image_id,
-                turn_abort=turn_abort,
-                failed_replies=app.state.failed_replies,
-            ),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
-            abort=turn_abort.abort,
-        )
-
-    @app.post("/api/continue", dependencies=[Depends(_same_origin)])
-    def continue_turn(
-        body: ContinueBody,
-        request: Request,
-        username: str = Depends(_current_user),
-    ):
-        """继续生成：服务端历史 + build_continue_message + force_continue=True。"""
-        if body.generation_id is not None:
-            _validate_generation_id(body.generation_id)
-        if body.mode not in MODES:
-            raise HTTPException(status_code=400, detail="不支持的模式")
-        resolved = _resolve_turn_settings(app.state.runtime, body)
-        ip = (request.client.host if request.client else None) or "unknown"
-        turn_abort = TurnAbort()
-        if body.background:
-            return app.state.generations.start(username, body.generation_id, lambda: chat_event_stream(
-                app.state.runtime, app.state.registry, username, body, ip, resolved,
-                force_continue=True, turn_abort=turn_abort, start_lock=app.state.generations.lock, failed_replies=app.state.failed_replies), turn_abort, len(app.state.registry.get_state(runtime, username).history))
-        return ClosingStreamingResponse(
-            chat_event_stream(
-                app.state.runtime,
-                app.state.registry,
-                username,
-                body,
-                ip,
-                resolved,
-                force_continue=True,
                 turn_abort=turn_abort,
                 failed_replies=app.state.failed_replies,
             ),
