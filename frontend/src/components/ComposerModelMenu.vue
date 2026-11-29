@@ -7,8 +7,15 @@ import {
   type ResolvedModelCapability,
 } from '../settings'
 
-const props = defineProps<{
+interface ModelGroup {
+  id: string
+  name: string
   models: string[]
+}
+
+const props = defineProps<{
+  providers: ModelGroup[]
+  providerId: string | null
   model: string
   thinking: boolean
   effort: string | null
@@ -17,7 +24,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  'update:model': [value: string]
+  'select-model': [providerId: string, model: string]
   'update:thinking': [value: boolean]
   'update:effort': [value: string]
 }>()
@@ -27,6 +34,19 @@ const view = ref<'main' | 'model' | 'effort'>('main')
 const trigger = ref<HTMLButtonElement | null>(null)
 const popover = ref<HTMLElement | null>(null)
 const menuStyle = ref<Record<string, string>>({})
+const modelSearch = ref('')
+const modelSearchInput = ref<HTMLInputElement | null>(null)
+const modelRow = ref<HTMLButtonElement | null>(null)
+const hasModels = computed(() => props.providers.some(provider => provider.models.length > 0))
+const modelGroups = computed(() => {
+  const query = modelSearch.value.trim().toLowerCase()
+  return props.providers.map(provider => ({
+    ...provider,
+    models: provider.name.toLowerCase().includes(query)
+      ? provider.models
+      : provider.models.filter(model => model.toLowerCase().includes(query)),
+  })).filter(provider => provider.models.length > 0)
+})
 
 const effectiveThinking = computed(() =>
   effectiveThinkingValue(props.capability, props.thinking),
@@ -64,7 +84,7 @@ function updatePosition() {
   const rightGap = Math.max(8, vw - rect.right)
   const clampedRight = Math.min(rightGap, Math.max(8, vw - width - 8))
   const bottom = Math.max(8, vh - rect.top + 8)
-  const maxHeight = Math.max(140, rect.top - 16)
+  const maxHeight = Math.max(0, rect.top - 16)
   menuStyle.value = {
     position: 'fixed',
     right: `${clampedRight}px`,
@@ -84,7 +104,7 @@ function closeMenu(restoreFocus = false) {
 }
 
 function toggleMenu() {
-  if (props.disabled || props.models.length === 0) return
+  if (props.disabled || !hasModels.value) return
   if (open.value) {
     closeMenu()
     return
@@ -95,9 +115,22 @@ function toggleMenu() {
   void nextTick(updatePosition)
 }
 
-function selectModel(nextModel: string) {
-  emit('update:model', nextModel)
+function openModelPicker(event: MouseEvent) {
+  modelSearch.value = ''
+  view.value = 'model'
+  if (event.detail === 0) {
+    void nextTick(() => modelSearchInput.value?.focus({ preventScroll: true }))
+  }
+}
+
+function returnFromModelPicker() {
   view.value = 'main'
+  void nextTick(() => modelRow.value?.focus({ preventScroll: true }))
+}
+
+function selectModel(providerId: string, nextModel: string) {
+  emit('select-model', providerId, nextModel)
+  returnFromModelPicker()
 }
 
 function selectEffort(nextEffort: string) {
@@ -123,7 +156,8 @@ function onDocumentKeyDown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
-    closeMenu(true)
+    if (view.value === 'model') returnFromModelPicker()
+    else closeMenu(true)
   }
 }
 
@@ -151,8 +185,8 @@ watch(() => props.disabled, (disabled) => {
   if (disabled) closeMenu()
 })
 
-watch(() => props.models.length, (count) => {
-  if (count === 0) closeMenu()
+watch(hasModels, (available) => {
+  if (!available) closeMenu()
 })
 
 onBeforeUnmount(() => {
@@ -170,7 +204,7 @@ onBeforeUnmount(() => {
     type="button"
     class="composer-model-trigger"
     :class="{ active: open }"
-    :disabled="disabled || models.length === 0"
+    :disabled="disabled || !hasModels"
     :aria-expanded="open"
     aria-haspopup="menu"
     :aria-label="`模型与思考设置：${triggerLabel}`"
@@ -193,7 +227,7 @@ onBeforeUnmount(() => {
       aria-label="模型与思考设置"
     >
       <div v-if="view === 'main'" class="menu-list" role="menu">
-        <button type="button" class="menu-row" role="menuitem" @click="view = 'model'">
+        <button ref="modelRow" type="button" class="menu-row" role="menuitem" @click="openModelPicker">
           <span class="row-label">模型</span>
           <span class="row-right">
             <span class="row-value">{{ model || '未选择' }}</span>
@@ -242,28 +276,42 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div v-else-if="view === 'model'" class="sub-menu">
-        <div class="sub-header">
-          <button type="button" class="back-btn" @click="view = 'main'">
-            <span aria-hidden="true">‹</span> 返回
+      <div v-else-if="view === 'model'" class="sub-menu model-picker">
+        <div class="sub-header model-search-bar">
+          <button type="button" class="back-btn" aria-label="返回模型与思考设置" @click="returnFromModelPicker">
+            <span aria-hidden="true">‹</span>
           </button>
-          <span class="sub-title">模型</span>
+          <input
+            ref="modelSearchInput"
+            v-model="modelSearch"
+            type="search"
+            class="model-search"
+            aria-label="搜索模型"
+            placeholder="搜索模型…"
+            autocomplete="off"
+            spellcheck="false"
+          />
         </div>
-        <div class="option-list" role="menu" aria-label="选择模型">
-          <button
-            v-for="item in models"
-            :key="item"
-            type="button"
-            class="option-row"
-            :class="{ selected: item === model }"
-            role="menuitemradio"
-            :aria-checked="item === model"
-            @click="selectModel(item)"
-          >
-            <span class="option-name">{{ item }}</span>
-            <span v-if="item === model" class="option-check" aria-hidden="true">✓</span>
-          </button>
+        <div v-if="modelGroups.length" class="option-list model-group-list" role="menu" aria-label="选择模型">
+          <div v-for="group in modelGroups" :key="group.id" role="group" :aria-label="group.name">
+            <div class="model-group-name" aria-hidden="true">{{ group.name }}</div>
+            <button
+              v-for="item in group.models"
+              :key="item"
+              type="button"
+              class="option-row"
+              :class="{ selected: group.id === providerId && item === model }"
+              role="menuitemradio"
+              :aria-checked="group.id === providerId && item === model"
+              :title="item"
+              @click="selectModel(group.id, item)"
+            >
+              <span class="option-name">{{ item }}</span>
+              <span v-if="group.id === providerId && item === model" class="option-check" aria-hidden="true">✓</span>
+            </button>
+          </div>
         </div>
+        <p v-else class="model-empty" role="status">没有匹配的模型</p>
       </div>
 
       <div v-else class="sub-menu">
@@ -491,6 +539,43 @@ onBeforeUnmount(() => {
   font-size: 0.84rem;
   font-weight: 600;
   color: var(--ink);
+}
+.model-picker {
+  max-height: 360px;
+}
+.model-search-bar {
+  flex-shrink: 0;
+}
+.model-search {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctl);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: 1rem;
+}
+.model-search:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.model-group-list {
+  overscroll-behavior: contain;
+}
+.model-group-name {
+  padding: 7px 10px 4px;
+  color: var(--ink-2);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+.model-empty {
+  margin: 0;
+  padding: 12px;
+  color: var(--ink-2);
+  font-size: 0.84rem;
 }
 .option-name {
   min-width: 0;

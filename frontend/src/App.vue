@@ -415,6 +415,10 @@ const maxWaitSecondsInput = ref<string | number>('')
 const currentProvider = computed(
   () => settings.value?.providers.find((p) => p.id === providerId.value) ?? null,
 )
+const selectableProviders = computed(() => {
+  const available = settings.value?.account_provider_preference?.available_provider_ids
+  return (settings.value?.providers ?? []).filter(provider => !available || available.includes(provider.id))
+})
 const providerSendNotice = computed(() => {
   if (providerInitializing.value) return '正在读取服务商偏好，请稍候。'
   if (!settings.value) return '设置尚未载入，请在设置区重试。'
@@ -422,7 +426,7 @@ const providerSendNotice = computed(() => {
   const provider = currentProvider.value
   if (!provider || !provider.models.includes(model.value)
     || settings.value.account_provider_preference?.available_provider_ids.includes(provider.id) === false) {
-    return '请在设置区选择可用的服务商和模型。'
+    return '请在输入框的模型菜单中选择可用的模型。'
   }
   return ''
 })
@@ -439,9 +443,9 @@ function setModel(nextModel: string, preferredEffort = effort.value) {
   effort.value = syncEffort(modelCapability.value, preferredEffort)
 }
 
-function setProvider(nextProvider: string | null, preferredEffort = effort.value) {
+function setProvider(nextProvider: string | null, preferredEffort = effort.value, nextModel?: string) {
   providerId.value = nextProvider
-  setModel(defaultProviderModel(currentProvider.value), preferredEffort)
+  setModel(nextModel ?? defaultProviderModel(currentProvider.value), preferredEffort)
 }
 
 function setThinking(enabled: boolean) {
@@ -656,12 +660,19 @@ async function persistProvider(provider: string) {
 }
 
 function changeProvider(event: Event) {
-  const provider = (event.target as HTMLSelectElement).value
+  selectProvider((event.target as HTMLSelectElement).value)
+}
+
+function selectProvider(provider: string, nextModel?: string) {
   const username = me.value?.username
   const s = settings.value
-  if (!username || !s?.providers.some(p => p.id === provider)
-    || s.account_provider_preference?.available_provider_ids.includes(provider) === false) return
-  setProvider(provider)
+  const selected = selectableProviders.value.find(item => item.id === provider)
+  if (!username || !s || !selected || (nextModel !== undefined && !selected.models.includes(nextModel))) return
+  if (provider === providerId.value) {
+    if (nextModel !== undefined) setModel(nextModel)
+    return
+  }
+  setProvider(provider, effort.value, nextModel)
   if (s.account_provider_preference === null) {
     saveProvider(browserStorage(), username, provider)
   } else {
@@ -1989,10 +2000,11 @@ async function onClearClick() {
           :model="model"
           :thinking="thinking"
           :effort="effort"
-          :models="currentProvider?.models ?? []"
+          :providers="selectableProviders"
+          :provider-id="providerId"
           :capability="modelCapability"
-          :disabled="sending || removingImage"
-          @update:model="setModel"
+          :disabled="sending || removingImage || providerInitializing"
+          @select-model="selectProvider"
           @update:thinking="setThinking"
           @update:effort="effort = $event"
         />
