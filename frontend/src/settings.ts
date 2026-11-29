@@ -7,7 +7,7 @@
  * 能力函数），前端只负责按元数据同步控件与合法选中值。
  */
 
-import type { ModelThinking, ProviderOption } from './api'
+import type { ModelThinking, ProviderOption, TurnSettings } from './api'
 
 export interface ProviderView {
   /** 该服务商的模型选项 */
@@ -39,6 +39,129 @@ export function modelThinking(
   model: string,
 ): ModelThinking {
   return provider?.model_thinking?.[model] ?? EMPTY_THINKING
+}
+
+export interface ResolvedModelCapability {
+  supportsThinking: boolean
+  thinkingRequired: boolean
+  effortLevels: string[]
+  defaultEffort: string | null
+}
+
+/** 解析当前模型真实思考能力（支持服务商级与模型级能力及强制思考标记） */
+export function resolveModelCapability(
+  provider: ProviderOption | null | undefined,
+  model: string,
+): ResolvedModelCapability {
+  const cap = modelThinking(provider, model)
+  const supportsThinking = cap.supports_thinking ?? provider?.supports_thinking ?? false
+  const thinkingRequired = supportsThinking && (cap.thinking_required ?? false)
+  return {
+    supportsThinking,
+    thinkingRequired,
+    effortLevels: supportsThinking ? cap.effort_levels : [],
+    defaultEffort: supportsThinking ? cap.default_effort : null,
+  }
+}
+
+export function effectiveThinkingValue(
+  capability: ResolvedModelCapability,
+  preferredThinking: boolean,
+): boolean {
+  if (!capability.supportsThinking) return false
+  if (capability.thinkingRequired) return true
+  return preferredThinking
+}
+
+const EFFORT_LABELS: Record<string, string> = {
+  minimal: '极低',
+  low: '低',
+  medium: '中',
+  high: '高',
+  xhigh: '极高',
+  max: '最高',
+}
+
+export function formatEffortLabel(effort: string | null | undefined): string {
+  if (!effort) return ''
+  return EFFORT_LABELS[effort] ?? effort
+}
+
+export function formatComposerModelLabel(params: {
+  model: string
+  thinking: boolean
+  effort: string | null
+  capability: ResolvedModelCapability
+}): string {
+  const { model, thinking, effort, capability } = params
+  if (!model) return '选择模型'
+  const activeThinking = effectiveThinkingValue(capability, thinking)
+  if (
+    activeThinking
+    && capability.effortLevels.length > 0
+    && effort !== null
+    && capability.effortLevels.includes(effort)
+  ) {
+    return `${model} · ${formatEffortLabel(effort)}`
+  }
+  return model
+}
+
+export function buildTurnSettings(params: {
+  hasPreset: boolean
+  mode: string
+  level: string
+  thinking: boolean
+  providerId: string | null
+  model: string
+  effort: string | null
+  capability: ResolvedModelCapability
+  maxOutputTokens: number | null
+  maxWaitSeconds: number | null
+}): TurnSettings {
+  const {
+    hasPreset, mode, level, thinking, providerId, model,
+    effort, capability, maxOutputTokens, maxWaitSeconds,
+  } = params
+  return {
+    ...(!hasPreset ? { mode, level } : {}),
+    thinking: effectiveThinkingValue(capability, thinking),
+    provider_id: providerId,
+    model,
+    reasoning_effort:
+      effort !== null && capability.effortLevels.includes(effort) ? effort : null,
+    max_output_tokens: maxOutputTokens,
+    max_wait_seconds: maxWaitSeconds,
+  }
+}
+
+export function thinkingPreferenceKey(username: string): string {
+  return `maa.thinking.${encodeURIComponent(username)}`
+}
+
+/** 深度思考默认开启；若本机已保存用户明确选择的关闭/开启状态，优先恢复该选择 */
+export function loadThinkingPreference(
+  storage: Storage | null,
+  username: string | null | undefined,
+): boolean {
+  if (!username) return true
+  try {
+    const saved = storage?.getItem(thinkingPreferenceKey(username))
+    if (saved === '0' || saved === 'false') return false
+    if (saved === '1' || saved === 'true') return true
+  } catch { /* storage may be unavailable */ }
+  return true
+}
+
+export function saveThinkingPreference(
+  storage: Storage | null,
+  username: string | null | undefined,
+  enabled: boolean,
+): void {
+  if (!username) return
+  try {
+    storage?.setItem(thinkingPreferenceKey(username), enabled ? '1' : '0')
+  } catch { /* storage may be unavailable */ }
 }
 
 /**

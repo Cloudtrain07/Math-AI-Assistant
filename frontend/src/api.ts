@@ -91,6 +91,10 @@ export interface ModelThinking {
   effort_levels: string[]
   /** 切换到该模型时同步的默认档位；无档位时为 null */
   default_effort: string | null
+  /** 可选的模型级思考能力覆盖；缺省时沿用服务商 supports_thinking */
+  supports_thinking?: boolean
+  /** 为 true 时表示模型强制开启思考，不可关闭 */
+  thinking_required?: boolean
 }
 
 /** /api/settings 返回的界面设置清单：只含展示字段，无任何内部配置 */

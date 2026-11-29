@@ -6,6 +6,7 @@ import ImageEditorDialog from './components/ImageEditorDialog.vue'
 import ChatWorkspace from './components/ChatWorkspace.vue'
 import ConversationSidebar from './components/ConversationSidebar.vue'
 import ChatSettingsDialog from './components/ChatSettingsDialog.vue'
+import ComposerModelMenu from './components/ComposerModelMenu.vue'
 import {
   TurnHttpError,
   RetrySaveError,
@@ -56,7 +57,14 @@ import { classifyDone, composeDaily, composeNotice } from './notice'
 import { collapsedScrollAdjustment } from './collapseAnchor'
 import { distanceFromBottom, isFollowingBottom, shouldShowJumpToBottom } from './scrollFollow'
 import { OUTPUT_TOKENS_BOUNDS, WAIT_SECONDS_BOUNDS, parseWebLimit } from './webLimits'
-import { modelThinking, providerView, syncEffort } from './settings'
+import {
+  buildTurnSettings,
+  loadThinkingPreference,
+  providerView,
+  resolveModelCapability,
+  saveThinkingPreference,
+  syncEffort,
+} from './settings'
 import { copyText } from './clipboard'
 import { formatAvgSpeed } from './speed'
 import { browserStorage, clearImportedProvider, selectedProvider, saveProvider } from './providerPreference'
@@ -391,9 +399,12 @@ function resetProviderPreference() {
   accountPreference = undefined
 }
 
-watch(() => me.value?.username, resetProviderPreference, { flush: 'sync' })
+watch(() => me.value?.username, (username) => {
+  resetProviderPreference()
+  thinking.value = loadThinkingPreference(browserStorage(), username)
+}, { flush: 'sync' })
 const model = ref('')
-const thinking = ref(false)
+const thinking = ref(true)
 /** 当前模型的思考强度；null 表示该模型不提供强度选择（不随请求发送） */
 const effort = ref<string | null>('high')
 /** 网页覆盖的输出上限：v-model 对 type=number 输入会把填写值转成 number、
@@ -418,11 +429,9 @@ const providerSendNotice = computed(() => {
 const newTurnBlocked = computed(() =>
   historyBusy.value || creationState.value !== 'idle' || !!providerSendNotice.value,
 )
-// 深度思考开关只在服务商支持时显示（与旧界面一致）；
-// 思考强度按当前模型的档位元数据显隐（Qwen3.7、MiMo 无强度选择）
-const supportsThinking = computed(() => currentProvider.value?.supports_thinking ?? false)
-const modelCapability = computed(() => modelThinking(currentProvider.value, model.value))
-const effortLevels = computed(() => modelCapability.value.effort_levels)
+// 思考能力与强度档位按当前模型真实能力计算；
+// 切换服务商或模型时同步思考强度，保持合法值或重置为默认档位
+const modelCapability = computed(() => resolveModelCapability(currentProvider.value, model.value))
 // 解答风格只在解答模式下显示（与旧界面一致）
 const modes = computed(() => settings.value?.modes ?? ['互动模式', '解答模式'])
 
@@ -435,8 +444,16 @@ watch(providerId, () => {
 // 切换服务商或模型后同步思考强度：合法值保留，非法值换成新模型的默认档位，
 // 无档位的模型清空（不发送强度参数），不残留上一模型的档位
 watch([providerId, model], () => {
-  effort.value = syncEffort(modelCapability.value, effort.value)
+  effort.value = syncEffort({
+    effort_levels: modelCapability.value.effortLevels,
+    default_effort: modelCapability.value.defaultEffort,
+  }, effort.value)
 })
+
+function setThinking(enabled: boolean) {
+  thinking.value = enabled
+  saveThinkingPreference(browserStorage(), me.value?.username, enabled)
+}
 
 const chatScroll = computed(() => workspace.value?.reader ?? null)
 
@@ -576,8 +593,11 @@ async function loadSettings() {
       ? selectedProvider(browserStorage(), username, s.providers, s.default_provider)
       : null
     model.value = providerView(s.providers, providerId.value).model
-    thinking.value = s.default_thinking
-    effort.value = s.default_reasoning_effort
+    thinking.value = loadThinkingPreference(browserStorage(), username)
+    effort.value = syncEffort({
+      effort_levels: modelCapability.value.effortLevels,
+      default_effort: modelCapability.value.defaultEffort,
+    }, s.default_reasoning_effort)
     if (s.account_provider_preference) await restoreProviderPreference()
   } catch {
     if (operation === preferenceOperation) failedPreference.value = { kind: 'settings' }
@@ -1273,18 +1293,18 @@ function resolveWebLimits(): ResolvedWebLimits | { error: string } {
 }
 
 function currentTurnSettings(limits: ResolvedWebLimits): TurnSettings {
-  const levels = effortLevels.value
-  return {
-    ...(!preset.value ? { mode: mode.value, level: level.value } : {}),
+  return buildTurnSettings({
+    hasPreset: !!preset.value,
+    mode: mode.value,
+    level: level.value,
     thinking: thinking.value,
-    provider_id: providerId.value,
+    providerId: providerId.value,
     model: model.value,
-    // 仅当前模型提供档位且选中值合法时发送强度；否则发 null（后端按缺省处理）
-    reasoning_effort:
-      effort.value !== null && levels.includes(effort.value) ? effort.value : null,
-    max_output_tokens: limits.maxOutputTokens,
-    max_wait_seconds: limits.maxWaitSeconds,
-  }
+    effort: effort.value,
+    capability: modelCapability.value,
+    maxOutputTokens: limits.maxOutputTokens,
+    maxWaitSeconds: limits.maxWaitSeconds,
+  })
 }
 
 async function runTurn(
@@ -1971,6 +1991,16 @@ async function onClearClick() {
           @keydown="onComposerKey"
           @input="autosizeComposer"
         ></textarea>
+        <ComposerModelMenu
+          v-model:model="model"
+          :thinking="thinking"
+          :effort="effort"
+          :models="currentProvider?.models ?? []"
+          :capability="modelCapability"
+          :disabled="sending || removingImage"
+          @update:thinking="setThinking"
+          @update:effort="effort = $event"
+        />
         <button v-if="sending && (!mobile || !accepted)" class="btn danger-btn" @click="stopStreaming">
           <svg viewBox="0 0 20 20" aria-hidden="true">
             <rect x="5.5" y="5.5" width="9" height="9" rx="1.5" />
@@ -1997,11 +2027,10 @@ async function onClearClick() {
     </ChatWorkspace>
     <template v-if="me">
       <ChatSettingsDialog
-        ref="settingsDialog" v-model:model="model" v-model:thinking="thinking" v-model:effort="effort"
+        ref="settingsDialog"
         v-model:max-output-tokens-input="maxOutputTokensInput" v-model:max-wait-seconds-input="maxWaitSecondsInput"
         :settings="settings" :provider-id="providerId" :provider-initializing="providerInitializing"
-        :failed-preference="!!failedPreference" :sending="sending" :models="currentProvider?.models"
-        :supports-thinking="supportsThinking" :effort-levels="effortLevels"
+        :failed-preference="!!failedPreference" :sending="sending"
         :auto-translate-thinking="autoTranslateThinking" :admin="!!me.local_admin"
         @provider="changeProvider" @retry="retryProviderPreference" @translation="setThinkingTranslation"
       />
@@ -2524,7 +2553,7 @@ select {
   z-index: 20;
   display: flex;
   gap: 8px;
-  align-items: center;
+  align-items: flex-end;
   padding: 8px 10px;
   margin: 6px 0 0;
   background: var(--surface);
@@ -2557,10 +2586,14 @@ select {
   border-color: var(--accent);
   box-shadow: var(--focus-ring);
 }
-.send {
-  padding: 0 18px;
+.send,
+.composer .danger-btn {
+  flex-shrink: 0;
   height: 38px;
   white-space: nowrap;
+}
+.send {
+  padding: 0 18px;
 }
 .send svg {
   width: 15px;
@@ -2748,7 +2781,7 @@ select {
   /* 第一行输入文字，第二行放附件与发送操作 */
   .composer {
     display: grid;
-    grid-template-columns: auto 1fr auto;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     gap: 6px 8px;
     align-items: center;
     margin: 10px 0 8px;
@@ -2765,6 +2798,12 @@ select {
     width: 44px;
     height: 44px;
   }
+  .composer :deep(.composer-model-trigger) {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+    max-width: 100%;
+  }
   .composer .send,
   .composer .danger-btn {
     grid-column: 3;
@@ -2772,6 +2811,16 @@ select {
     /* 普通长度即取自然宽度，靠右对齐，不铺满整行 */
     justify-self: end;
     height: 44px;
+  }
+}
+
+@media (max-width: 380px) {
+  .composer {
+    gap: 6px;
+  }
+  .composer .send,
+  .composer .danger-btn {
+    padding: 0 12px;
   }
 }
 

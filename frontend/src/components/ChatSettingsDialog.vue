@@ -10,16 +10,10 @@ defineProps<{
   providerInitializing: boolean
   failedPreference: boolean
   sending: boolean
-  models: string[] | undefined
-  supportsThinking: boolean
-  effortLevels: string[]
   autoTranslateThinking: boolean
   admin: boolean
 }>()
 const emit = defineEmits<{ provider: [event: Event]; translation: [event: Event]; retry: [] }>()
-const model = defineModel<string>('model', { required: true })
-const thinking = defineModel<boolean>('thinking', { required: true })
-const effort = defineModel<string | null>('effort', { required: true })
 const maxOutputTokensInput = defineModel<string | number>('maxOutputTokensInput', { required: true })
 const maxWaitSecondsInput = defineModel<string | number>('maxWaitSecondsInput', { required: true })
 const dialog = ref<HTMLDialogElement | null>(null)
@@ -52,26 +46,6 @@ defineExpose({ open: () => dialog.value?.showModal() })
           重试
         </button>
       </label>
-      <label>
-        模型
-        <select v-model="model" :disabled="sending || !models">
-          <option v-for="m in models ?? []" :key="m" :value="m">
-            {{ m }}
-          </option>
-        </select>
-      </label>
-      <template v-if="supportsThinking">
-        <label class="checkbox">
-          <input v-model="thinking" type="checkbox" :disabled="sending" />
-          深度思考模式（更严谨，稍慢）
-        </label>
-        <label v-if="effortLevels.length > 0">
-          思考强度
-          <select v-model="effort" :disabled="sending">
-            <option v-for="l in effortLevels" :key="l" :value="l">{{ l }}</option>
-          </select>
-        </label>
-      </template>
       <label>
         最大输出 token
         <input

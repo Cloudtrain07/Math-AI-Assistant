@@ -1,5 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { modelThinking, providerView, syncEffort } from './settings'
+import {
+  buildTurnSettings,
+  effectiveThinkingValue,
+  formatComposerModelLabel,
+  formatEffortLabel,
+  loadThinkingPreference,
+  modelThinking,
+  providerView,
+  resolveModelCapability,
+  saveThinkingPreference,
+  syncEffort,
+} from './settings'
 import type { ModelThinking, ProviderOption } from './api'
 
 const providers: ProviderOption[] = [
@@ -111,5 +122,173 @@ describe('syncEffort', () => {
 
   it('当前值为 null 且模型有档位时取默认档位', () => {
     expect(syncEffort(qwen38, null)).toBe('xhigh')
+  })
+})
+
+function memoryStorage(initial: Record<string, string> = {}): Storage {
+  const data = new Map(Object.entries(initial))
+  return {
+    get length() { return data.size },
+    clear() { data.clear() },
+    getItem(key: string) { return data.get(key) ?? null },
+    key(index: number) { return Array.from(data.keys())[index] ?? null },
+    removeItem(key: string) { data.delete(key) },
+    setItem(key: string, value: string) { data.set(key, String(value)) },
+  }
+}
+
+describe('thinking preference persistence', () => {
+  it('未保存过设置时默认开启深度思考', () => {
+    const storage = memoryStorage()
+    expect(loadThinkingPreference(storage, 'alice')).toBe(true)
+    expect(loadThinkingPreference(null, 'alice')).toBe(true)
+  })
+
+  it('已保存用户明确关闭的状态时优先恢复关闭', () => {
+    const storage = memoryStorage()
+    saveThinkingPreference(storage, 'alice', false)
+    expect(loadThinkingPreference(storage, 'alice')).toBe(false)
+    expect(loadThinkingPreference(storage, 'bob')).toBe(true)
+  })
+
+  it('重新开启后保存并恢复开启状态', () => {
+    const storage = memoryStorage()
+    saveThinkingPreference(storage, 'alice', false)
+    saveThinkingPreference(storage, 'alice', true)
+    expect(loadThinkingPreference(storage, 'alice')).toBe(true)
+  })
+})
+
+describe('resolveModelCapability & composer label', () => {
+  const mixedProvider: ProviderOption = {
+    id: 'mixed',
+    name: 'Mixed',
+    models: ['toggleable', 'no-effort', 'no-thinking', 'mandatory'],
+    default_model: 'toggleable',
+    supports_thinking: true,
+    model_thinking: {
+      toggleable: { effort_levels: ['low', 'high', 'max'], default_effort: 'high' },
+      'no-effort': { effort_levels: [], default_effort: null },
+      'no-thinking': { effort_levels: [], default_effort: null, supports_thinking: false },
+      mandatory: { effort_levels: ['low', 'high'], default_effort: 'high', thinking_required: true },
+    },
+  }
+
+  it('深度思考开启且支持强度时显示 模型名 · 中文强度', () => {
+    const cap = resolveModelCapability(mixedProvider, 'toggleable')
+    expect(formatEffortLabel('high')).toBe('高')
+    expect(formatComposerModelLabel({
+      model: 'toggleable',
+      thinking: true,
+      effort: 'high',
+      capability: cap,
+    })).toBe('toggleable · 高')
+  })
+
+  it('关闭深度思考后仅显示模型名', () => {
+    const cap = resolveModelCapability(mixedProvider, 'toggleable')
+    expect(formatComposerModelLabel({
+      model: 'toggleable',
+      thinking: false,
+      effort: 'high',
+      capability: cap,
+    })).toBe('toggleable')
+  })
+
+  it('不支持强度的模型即使开启思考也只显示模型名', () => {
+    const cap = resolveModelCapability(mixedProvider, 'no-effort')
+    expect(formatComposerModelLabel({
+      model: 'no-effort',
+      thinking: true,
+      effort: null,
+      capability: cap,
+    })).toBe('no-effort')
+  })
+
+  it('不支持思考的模型始终返回 effectiveThinking=false 并仅显示模型名', () => {
+    const cap = resolveModelCapability(mixedProvider, 'no-thinking')
+    expect(cap.supportsThinking).toBe(false)
+    expect(effectiveThinkingValue(cap, true)).toBe(false)
+    expect(formatComposerModelLabel({
+      model: 'no-thinking',
+      thinking: true,
+      effort: 'high',
+      capability: cap,
+    })).toBe('no-thinking')
+  })
+
+  it('强制思考模型即使偏好关闭仍体现开启状态与当前档位', () => {
+    const cap = resolveModelCapability(mixedProvider, 'mandatory')
+    expect(cap.thinkingRequired).toBe(true)
+    expect(effectiveThinkingValue(cap, false)).toBe(true)
+    expect(formatComposerModelLabel({
+      model: 'mandatory',
+      thinking: false,
+      effort: 'high',
+      capability: cap,
+    })).toBe('mandatory · 高')
+  })
+
+  it('buildTurnSettings 在切换开关和档位后生成对应请求配置', () => {
+    const cap = resolveModelCapability(mixedProvider, 'toggleable')
+    const offPayload = buildTurnSettings({
+      hasPreset: false,
+      mode: '互动模式',
+      level: '高中',
+      thinking: false,
+      providerId: 'mixed',
+      model: 'toggleable',
+      effort: 'max',
+      capability: cap,
+      maxOutputTokens: null,
+      maxWaitSeconds: null,
+    })
+    expect(offPayload.thinking).toBe(false)
+    expect(offPayload.model).toBe('toggleable')
+    expect(offPayload.reasoning_effort).toBe('max')
+
+    const onPayload = buildTurnSettings({
+      hasPreset: false,
+      mode: '互动模式',
+      level: '高中',
+      thinking: true,
+      providerId: 'mixed',
+      model: 'toggleable',
+      effort: 'low',
+      capability: cap,
+      maxOutputTokens: 2048,
+      maxWaitSeconds: 120,
+    })
+    expect(onPayload).toEqual({
+      mode: '互动模式',
+      level: '高中',
+      thinking: true,
+      provider_id: 'mixed',
+      model: 'toggleable',
+      reasoning_effort: 'low',
+      max_output_tokens: 2048,
+      max_wait_seconds: 120,
+    })
+
+    const mandatoryCap = resolveModelCapability(mixedProvider, 'mandatory')
+    expect(buildTurnSettings({
+      hasPreset: true,
+      mode: '互动模式',
+      level: '高中',
+      thinking: false,
+      providerId: 'mixed',
+      model: 'mandatory',
+      effort: 'high',
+      capability: mandatoryCap,
+      maxOutputTokens: null,
+      maxWaitSeconds: null,
+    })).toEqual({
+      thinking: true,
+      provider_id: 'mixed',
+      model: 'mandatory',
+      reasoning_effort: 'high',
+      max_output_tokens: null,
+      max_wait_seconds: null,
+    })
   })
 })
