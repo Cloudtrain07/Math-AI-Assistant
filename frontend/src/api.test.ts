@@ -162,28 +162,15 @@ describe('聊天请求的 HTTP 400 提示', () => {
     max_wait_seconds: null,
   }
 
-  it('streamChat：400 的字符串 detail 直接展示（设置校验中文提示可见）', async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(JSON.stringify({ detail: '最大输出 token必须是整数，不接受 true/false' }), {
-        status: 400,
-      }),
-    )
-    vi.stubGlobal('fetch', fetchMock)
+  it.each([
+    '最大输出 token必须是整数，不接受 true/false',
+    '最大等待时间需在 15–7200 之间，请修改后重试',
+  ])('streamChat 展示 HTTP 400 设置校验提示：%s', async (detail) => {
+    vi.stubGlobal('fetch', vi.fn(async () =>
+      new Response(JSON.stringify({ detail }), { status: 400 }),
+    ))
 
-    await expect(
-      streamChat('1+1=?', settings, {}),
-    ).rejects.toThrow('最大输出 token必须是整数，不接受 true/false')
-  })
-
-  it('streamChat：400 的字符串 detail 直接展示', async () => {
-    const fetchMock = vi.fn(async () =>
-      new Response(JSON.stringify({ detail: '最大等待时间需在 15–7200 之间，请修改后重试' }), {
-        status: 400,
-      }),
-    )
-    vi.stubGlobal('fetch', fetchMock)
-
-    await expect(streamChat('把上一步讲完', settings, {})).rejects.toThrow('最大等待时间需在 15–7200 之间')
+    await expect(streamChat('把上一步讲完', settings, {})).rejects.toThrow(detail)
   })
 
   it('没有可读 detail 时保留通用错误；401 仍提示重新登录', async () => {

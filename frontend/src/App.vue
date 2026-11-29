@@ -60,7 +60,7 @@ import { OUTPUT_TOKENS_BOUNDS, WAIT_SECONDS_BOUNDS, parseWebLimit } from './webL
 import {
   buildTurnSettings,
   loadThinkingPreference,
-  providerView,
+  defaultProviderModel,
   resolveModelCapability,
   saveThinkingPreference,
   syncEffort,
@@ -393,7 +393,7 @@ let preferenceOperation = 0
 function resetProviderPreference() {
   ++preferenceOperation
   settings.value = null
-  providerId.value = null
+  setProvider(null)
   providerInitializing.value = false
   failedPreference.value = null
   accountPreference = undefined
@@ -406,7 +406,7 @@ watch(() => me.value?.username, (username) => {
 const model = ref('')
 const thinking = ref(true)
 /** 当前模型的思考强度；null 表示该模型不提供强度选择（不随请求发送） */
-const effort = ref<string | null>('high')
+const effort = ref<string | null>(null)
 /** 网页覆盖的输出上限：v-model 对 type=number 输入会把填写值转成 number、
  * 留空仍是空字符串，因此声明为 string | number；发送前统一解析校验 */
 const maxOutputTokensInput = ref<string | number>('')
@@ -429,26 +429,20 @@ const providerSendNotice = computed(() => {
 const newTurnBlocked = computed(() =>
   historyBusy.value || creationState.value !== 'idle' || !!providerSendNotice.value,
 )
-// 思考能力与强度档位按当前模型真实能力计算；
-// 切换服务商或模型时同步思考强度，保持合法值或重置为默认档位
+// 思考能力与强度档位按当前模型能力计算
 const modelCapability = computed(() => resolveModelCapability(currentProvider.value, model.value))
 // 解答风格只在解答模式下显示（与旧界面一致）
 const modes = computed(() => settings.value?.modes ?? ['互动模式', '解答模式'])
 
-// 切换服务商：模型列表与选中值同步为新服务商配置，避免残留无效模型
-watch(providerId, () => {
-  const providers = settings.value?.providers ?? []
-  model.value = providerView(providers, providerId.value).model
-}, { flush: 'sync' })
+function setModel(nextModel: string, preferredEffort = effort.value) {
+  model.value = nextModel
+  effort.value = syncEffort(modelCapability.value, preferredEffort)
+}
 
-// 切换服务商或模型后同步思考强度：合法值保留，非法值换成新模型的默认档位，
-// 无档位的模型清空（不发送强度参数），不残留上一模型的档位
-watch([providerId, model], () => {
-  effort.value = syncEffort({
-    effort_levels: modelCapability.value.effortLevels,
-    default_effort: modelCapability.value.defaultEffort,
-  }, effort.value)
-})
+function setProvider(nextProvider: string | null, preferredEffort = effort.value) {
+  providerId.value = nextProvider
+  setModel(defaultProviderModel(currentProvider.value), preferredEffort)
+}
 
 function setThinking(enabled: boolean) {
   thinking.value = enabled
@@ -589,16 +583,12 @@ async function loadSettings() {
     settings.value = s
     level.value = s.default_level
     mode.value = s.default_mode
-    providerId.value = s.account_provider_preference === null
-      ? selectedProvider(browserStorage(), username, s.providers, s.default_provider)
-      : null
-    model.value = providerView(s.providers, providerId.value).model
-    thinking.value = loadThinkingPreference(browserStorage(), username)
-    effort.value = syncEffort({
-      effort_levels: modelCapability.value.effortLevels,
-      default_effort: modelCapability.value.defaultEffort,
-    }, s.default_reasoning_effort)
-    if (s.account_provider_preference) await restoreProviderPreference()
+    if (s.account_provider_preference) {
+      await restoreProviderPreference()
+    } else {
+      const provider = selectedProvider(browserStorage(), username, s.providers, s.default_provider)
+      setProvider(provider, s.default_reasoning_effort)
+    }
   } catch {
     if (operation === preferenceOperation) failedPreference.value = { kind: 'settings' }
   } finally {
@@ -614,7 +604,7 @@ async function restoreProviderPreference() {
   providerInitializing.value = true
   failedPreference.value = null
   const available = s.account_provider_preference.available_provider_ids
-  providerId.value = null
+  setProvider(null)
   try {
     let current = await fetchProviderPreference(username)
     if (operation !== preferenceOperation) return
@@ -630,8 +620,9 @@ async function restoreProviderPreference() {
       }
     }
     accountPreference = current
-    providerId.value = current.provider_id !== null && available.includes(current.provider_id)
+    const provider = current.provider_id !== null && available.includes(current.provider_id)
       ? current.provider_id : s.default_provider
+    setProvider(provider, s.default_reasoning_effort)
   } catch {
     if (operation === preferenceOperation) failedPreference.value = { kind: 'read' }
   } finally {
@@ -670,7 +661,7 @@ function changeProvider(event: Event) {
   const s = settings.value
   if (!username || !s?.providers.some(p => p.id === provider)
     || s.account_provider_preference?.available_provider_ids.includes(provider) === false) return
-  providerId.value = provider
+  setProvider(provider)
   if (s.account_provider_preference === null) {
     saveProvider(browserStorage(), username, provider)
   } else {
@@ -1318,12 +1309,15 @@ async function runTurn(
   const pendingUnsent = kind === 'chat' && pendingImage.value && !pendingImage.value.sent
   if (kind === 'chat' && !text && !pendingUnsent) return
   // 请求开始前验证覆盖值：无效时不进入发送流程、不清空输入草稿
-  const limits = kind === 'resume' ? { maxOutputTokens: null, maxWaitSeconds: null } : resolveWebLimits()
-  if ('error' in limits) {
-    showComposerError(limits.error)
-    return
+  let requestSettings: TurnSettings | undefined
+  if (kind === 'chat') {
+    const limits = resolveWebLimits()
+    if ('error' in limits) {
+      showComposerError(limits.error)
+      return
+    }
+    requestSettings = currentTurnSettings(limits)
   }
-  const requestSettings = currentTurnSettings(limits)
   const epoch = restoreEpoch
   const current = () => epoch === restoreEpoch
   let target = conversationId.value
@@ -1472,7 +1466,7 @@ async function runTurn(
     }
     let result
     try {
-      result = kind === 'chat' ? await streamChat(text, requestSettings, handlers)
+      result = requestSettings ? await streamChat(text, requestSettings, handlers)
         : await attachGeneration(generationId, handlers)
     } catch (err) {
       if (!current()) return
@@ -1992,12 +1986,13 @@ async function onClearClick() {
           @input="autosizeComposer"
         ></textarea>
         <ComposerModelMenu
-          v-model:model="model"
+          :model="model"
           :thinking="thinking"
           :effort="effort"
           :models="currentProvider?.models ?? []"
           :capability="modelCapability"
           :disabled="sending || removingImage"
+          @update:model="setModel"
           @update:thinking="setThinking"
           @update:effort="effort = $event"
         />
@@ -2114,13 +2109,6 @@ async function onClearClick() {
 }
 .btn:disabled {
   cursor: default;
-}
-.btn.ghost.armed {
-  /* 二次确认态用危险色：清空不可撤销，提示要区别于普通次级按钮 */
-  border-color: var(--danger);
-  color: var(--danger);
-  background: var(--danger-bg);
-  font-weight: 600;
 }
 .icon-btn {
   border: 1px solid var(--line);

@@ -9,25 +9,8 @@
 
 import type { ModelThinking, ProviderOption, TurnSettings } from './api'
 
-export interface ProviderView {
-  /** 该服务商的模型选项 */
-  models: string[]
-  /** 切换后选中的模型：默认模型，缺省时取第一个选项 */
-  model: string
-  /** 是否显示深度思考开关与思考强度 */
-  supportsThinking: boolean
-}
-
-export function providerView(
-  providers: ProviderOption[],
-  providerId: string | null,
-): ProviderView {
-  const provider = providers.find((p) => p.id === providerId)
-  if (!provider) {
-    return { models: [], model: '', supportsThinking: false }
-  }
-  const model = provider.default_model ?? provider.models[0] ?? ''
-  return { models: provider.models, model, supportsThinking: provider.supports_thinking }
+export function defaultProviderModel(provider: ProviderOption | null): string {
+  return provider?.default_model ?? provider?.models[0] ?? ''
 }
 
 /** 无档位时的兜底能力：不显示强度选择，也不发送强度参数 */
@@ -170,8 +153,8 @@ export function saveThinkingPreference(
  * - 当前值仍合法：保留；
  * - 当前值非法（如从 DeepSeek 的 high 切到 Qwen3.8）：换成新模型的默认档位。
  */
-export function syncEffort(capability: ModelThinking, current: string | null): string | null {
-  if (capability.effort_levels.length === 0) return null
-  if (current !== null && capability.effort_levels.includes(current)) return current
-  return capability.default_effort ?? capability.effort_levels[0] ?? null
+export function syncEffort(capability: ResolvedModelCapability, current: string | null): string | null {
+  if (capability.effortLevels.length === 0) return null
+  if (current !== null && capability.effortLevels.includes(current)) return current
+  return capability.defaultEffort ?? capability.effortLevels[0] ?? null
 }

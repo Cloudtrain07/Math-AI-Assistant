@@ -6,12 +6,12 @@ import {
   formatEffortLabel,
   loadThinkingPreference,
   modelThinking,
-  providerView,
+  defaultProviderModel,
   resolveModelCapability,
   saveThinkingPreference,
   syncEffort,
 } from './settings'
-import type { ModelThinking, ProviderOption } from './api'
+import type { ProviderOption } from './api'
 
 const providers: ProviderOption[] = [
   {
@@ -37,34 +37,18 @@ const providers: ProviderOption[] = [
   },
 ]
 
-describe('providerView', () => {
-  it('返回所选服务商的模型列表与默认模型', () => {
-    expect(providerView(providers, 'deepseek')).toEqual({
-      models: ['deepseek-v4-flash', 'deepseek-v4-pro'],
-      model: 'deepseek-v4-flash',
-      supportsThinking: true,
-    })
+describe('defaultProviderModel', () => {
+  it('优先返回服务商配置的默认模型', () => {
+    expect(defaultProviderModel({ ...providers[0], default_model: 'deepseek-v4-pro' })).toBe('deepseek-v4-pro')
   })
 
   it('默认模型缺失时回退到第一个选项', () => {
-    expect(providerView(providers, 'plain')).toEqual({
-      models: ['plain-model'],
-      model: 'plain-model',
-      supportsThinking: false,
-    })
+    expect(defaultProviderModel(providers[1])).toBe('plain-model')
   })
 
-  it('未知或未选服务商返回空视图（思考控件隐藏）', () => {
-    expect(providerView(providers, 'nope')).toEqual({
-      models: [],
-      model: '',
-      supportsThinking: false,
-    })
-    expect(providerView(providers, null)).toEqual({
-      models: [],
-      model: '',
-      supportsThinking: false,
-    })
+  it('未选服务商或模型列表为空时返回空值', () => {
+    expect(defaultProviderModel(null)).toBe('')
+    expect(defaultProviderModel({ ...providers[1], models: [] })).toBe('')
   })
 })
 
@@ -96,15 +80,18 @@ describe('modelThinking', () => {
 })
 
 describe('syncEffort', () => {
-  const deepseek = modelThinking(providers[0], 'deepseek-v4-flash')
-  const qwen38: ModelThinking = {
-    effort_levels: ['low', 'medium', 'xhigh'],
-    default_effort: 'xhigh',
-  }
-  const noLevels: ModelThinking = { effort_levels: [], default_effort: null }
+  const deepseek = resolveModelCapability(providers[0], 'deepseek-v4-flash')
+  const qwen38 = resolveModelCapability({
+    ...providers[0],
+    model_thinking: {
+      'qwen3.8-flash': { effort_levels: ['low', 'medium', 'xhigh'], default_effort: 'xhigh' },
+    },
+  }, 'qwen3.8-flash')
+  const noLevels = resolveModelCapability(providers[0], 'qwen3.7-flash')
 
   it('合法值保留：DeepSeek 的 high 切换后不变', () => {
     expect(syncEffort(deepseek, 'high')).toBe('high')
+    expect(syncEffort(deepseek, 'low')).toBe('low')
   })
 
   it('DeepSeek 的 high 切到 Qwen3.8 时同步为默认档位 xhigh（官方映射值不再展示）', () => {

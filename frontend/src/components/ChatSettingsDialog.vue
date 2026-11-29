@@ -125,13 +125,6 @@ select {
   color: var(--ink-2);
   font-size: 0.84rem;
 }
-.panel-grid label.checkbox {
-  flex-direction: row;
-  align-items: center;
-  gap: 7px;
-  color: var(--ink);
-  padding-top: 18px;
-}
 .panel-grid input[type='checkbox'] {
   width: 16px;
   height: 16px;
@@ -147,11 +140,9 @@ select {
   color: var(--ink-3);
   font-size: 0.78rem;
 }
-.thinking-translation-setting { grid-column: 1 / -1; min-width: 0; }
 .thinking-translation-setting small { color: var(--ink-2); }
 
 
 .panel-grid select { width: 100%; min-width: 0; }
 .panel-grid label { min-width: 0; }
-@media (max-width: 460px) { .panel-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>
